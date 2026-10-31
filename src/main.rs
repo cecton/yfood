@@ -8,10 +8,10 @@ mod ui;
 use anyhow::{Result, bail};
 
 use api::{Client, SessionEnd};
-use catalogue::{Catalogue, Target, targets};
+use catalogue::{Catalogue, Target, targets, title_groups};
 use login::Session;
 use models::{Address, Charge, Plan, Product, Subscription};
-use ui::{Action, Choice};
+use ui::{Action, Choice, Nav};
 
 fn main() -> Result<()> {
     match run() {
@@ -70,6 +70,7 @@ fn run() -> Result<()> {
                 add_subscription(
                     &client,
                     &catalogue,
+                    &subs,
                     &charges,
                     addresses.as_deref().unwrap_or_default(),
                     products.as_deref().unwrap_or_default(),
@@ -124,44 +125,134 @@ fn ensure_session(session: &Session) -> Result<()> {
     Ok(())
 }
 
-/// Walks the new-subscription screen and sends nothing until the user confirms.
+/// The steps of the new-subscription screen, in the order they are passed through.
+#[derive(Clone, Copy)]
+enum Step {
+    Address,
+    Product,
+    Market,
+    Plan,
+    Quantity,
+    FirstDelivery,
+}
+
+/// Walks the new-subscription screen and sends nothing until the user confirms. Back
+/// on a step returns to the one shown before it; Back on the first step returns to the
+/// subscription menu.
 fn add_subscription(
     client: &Client,
     catalogue: &Catalogue,
+    subs: &[Subscription],
     charges: &[Charge],
     addresses: &[Address],
     products: &[Product],
 ) -> Result<()> {
-    let Some(address) = ui::choose_address(addresses)? else {
+    if addresses.is_empty() {
         ui::info("No shipping address to deliver to — add one in the portal.");
         return Ok(());
-    };
-    let address = &addresses[address];
+    }
     let targets = targets(products, catalogue);
-    let Some(target) = ui::choose_target(&targets)? else {
+    let groups = title_groups(&targets);
+    if groups.is_empty() {
         ui::info("No product on this store can be subscribed to.");
         return Ok(());
-    };
-    let target = &targets[target];
-    let Some(plan) = ui::choose_target_plan(catalogue, target)? else {
-        ui::info("That product has no subscription plan.");
-        return Ok(());
-    };
-    let quantity = ui::ask_new_quantity()?;
+    }
 
-    // Default the first delivery to the next one queued *for this address*, so the
-    // new line rides in a box that is going out anyway. A charge ships to a single
-    // address: picking the account's earliest date instead would open a second box
-    // on the same day for the other address.
-    let Some(first_delivery) = ui::ask_first_delivery(next_delivery(charges, address.id))? else {
-        ui::info("Nothing changed.");
-        return Ok(());
+    // The answers so far. Going back and picking again overwrites an answer.
+    let mut address = 0;
+    let mut group = 0;
+    let mut market = 0;
+    let mut plan = 0;
+    let mut quantity = 1;
+    let mut history: Vec<Step> = Vec::new();
+    let mut step = if addresses.len() > 1 {
+        Step::Address
+    } else {
+        Step::Product
     };
 
+    // `next` is the step to move to, or `None` for Back.
+    let first_delivery = loop {
+        let next = match step {
+            Step::Address => match ui::choose_address(addresses)? {
+                Nav::Pick(i) => {
+                    address = i;
+                    Some(Step::Product)
+                }
+                Nav::Back => None,
+            },
+            Step::Product => match ui::choose_group(&groups)? {
+                Nav::Pick(g) => {
+                    group = g;
+                    // A market the customer already gets is the one to use; a title
+                    // sold in one market has nothing to choose.
+                    match subscribed_market(groups[g], subs).or((groups[g].len() == 1).then_some(0))
+                    {
+                        Some(m) => {
+                            market = m;
+                            Some(Step::Plan)
+                        }
+                        None => Some(Step::Market),
+                    }
+                }
+                Nav::Back => None,
+            },
+            Step::Market => match ui::choose_market(groups[group])? {
+                Nav::Pick(m) => {
+                    market = m;
+                    Some(Step::Plan)
+                }
+                Nav::Back => None,
+            },
+            Step::Plan => {
+                let target = &groups[group][market];
+                let plans = catalogue.subscription_plans_for(Some(&target.product.product_id()));
+                match ui::choose_new_plan(&target.product.title, &plans)? {
+                    Nav::Pick(p) => {
+                        plan = p;
+                        Some(Step::Quantity)
+                    }
+                    Nav::Back => None,
+                }
+            }
+            Step::Quantity => match ui::ask_new_quantity()? {
+                Nav::Pick(q) => {
+                    quantity = q;
+                    Some(Step::FirstDelivery)
+                }
+                Nav::Back => None,
+            },
+            // Default the first delivery to the next one queued *for this address*, so
+            // the new line rides in a box that is going out anyway. A charge ships to a
+            // single address: picking the account's earliest date instead would open a
+            // second box on the same day for the other address.
+            Step::FirstDelivery => {
+                match ui::ask_first_delivery(next_delivery(charges, addresses[address].id))? {
+                    Nav::Pick(date) => break date,
+                    Nav::Back => None,
+                }
+            }
+        };
+        match next {
+            Some(next) => {
+                history.push(step);
+                step = next;
+            }
+            None => match history.pop() {
+                Some(previous) => step = previous,
+                None => return Ok(()),
+            },
+        }
+    };
+
+    let address = &addresses[address];
+    let target = &groups[group][market];
+    let plan = catalogue.subscription_plans_for(Some(&target.product.product_id()))[plan];
     let after = format!(
-        "{}× {} · {} · first delivery {} · to {}",
+        "{}× {} ({}) · {} · first delivery {} · to {}",
         quantity,
         target.product.title,
+        target.variant.sku().unwrap_or("-"),
         plan.short_interval(),
         first_delivery,
         address.label()
@@ -190,6 +281,17 @@ fn add_subscription(
             .unwrap_or("-")
     ));
     Ok(())
+}
+
+/// The market of a title the customer already receives, if any: one with an active
+/// subscription. That is the market they get, so it is used without asking. A
+/// cancelled subscription delivers nothing and must not pin the title to its market.
+fn subscribed_market(group: &[Target], subs: &[Subscription]) -> Option<usize> {
+    group.iter().position(|t| {
+        let product_id = t.product.product_id();
+        subs.iter()
+            .any(|s| s.is_active() && s.product_id() == Some(product_id.as_str()))
+    })
 }
 
 /// The date the next queued delivery at `address_id` is scheduled for, if any — the
@@ -601,6 +703,41 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(next_delivery(&[undated, no_address], 7), None);
+    }
+
+    #[test]
+    fn a_subscribed_market_is_the_one_used_for_its_title() {
+        let mut nl = product();
+        nl.external_product_id = 1;
+        let mut de = product();
+        de.external_product_id = 2;
+        let group = [
+            Target {
+                product: &nl,
+                variant: nl.variant().unwrap(),
+            },
+            Target {
+                product: &de,
+                variant: de.variant().unwrap(),
+            },
+        ];
+        let on_de: Vec<Subscription> = serde_json::from_value(serde_json::json!([
+            {"id": 1, "status": "active", "order_interval_frequency": 6,
+             "order_interval_unit": "week", "external_product_id": {"ecommerce": "2"}}
+        ]))
+        .unwrap();
+        assert_eq!(subscribed_market(&group, &on_de), Some(1));
+        assert_eq!(subscribed_market(&group, &[]), None);
+        let cancelled_on_de: Vec<Subscription> = serde_json::from_value(serde_json::json!([
+            {"id": 1, "status": "cancelled", "order_interval_frequency": 6,
+             "order_interval_unit": "week", "external_product_id": {"ecommerce": "2"}}
+        ]))
+        .unwrap();
+        assert_eq!(
+            subscribed_market(&group, &cancelled_on_de),
+            None,
+            "a cancelled subscription does not pin the title to its market"
+        );
     }
 
     #[test]

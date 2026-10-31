@@ -170,17 +170,31 @@ pub fn choose_subscription(subs: &mut [Subscription]) -> Result<Choice> {
     })
 }
 
-/// Returns the address to deliver to, or `None` when the account has none. A single
-/// address is not worth a menu.
-pub fn choose_address(addresses: &[Address]) -> Result<Option<usize>> {
-    match addresses.len() {
-        0 => Ok(None),
-        1 => Ok(Some(0)),
-        _ => {
-            let labels: Vec<String> = addresses.iter().map(Address::label).collect();
-            Ok(Some(pick("Deliver to", &labels, 0)?))
-        }
+/// What a step of the new-subscription screen resolves to: a pick, or Back to the step
+/// before it.
+pub enum Nav<T> {
+    Pick(T),
+    Back,
+}
+
+/// The row that steps back, the same one `choose_action` ends with.
+const BACK: &str = "Back";
+
+/// Maps the row a picker returned to `Nav`. The Back row is the one after the `options`.
+fn nav(index: usize, options: usize) -> Nav<usize> {
+    if index < options {
+        Nav::Pick(index)
+    } else {
+        Nav::Back
     }
+}
+
+/// Returns the address to deliver to. Only asked when the account has several; a
+/// single address is not worth a menu.
+pub fn choose_address(addresses: &[Address]) -> Result<Nav<usize>> {
+    let mut labels: Vec<String> = addresses.iter().map(Address::label).collect();
+    labels.push(BACK.to_string());
+    Ok(nav(pick("Deliver to", &labels, 0)?, addresses.len()))
 }
 
 /// `"Fruity Strawberry    Drink   60002_DE   20.35 EUR"` — the title alone is not
@@ -203,55 +217,85 @@ pub fn target_line(target: &Target) -> String {
     )
 }
 
-/// Returns the picked target, or `None` when there is nothing to offer.
-pub fn choose_target(targets: &[Target]) -> Result<Option<usize>> {
-    if targets.is_empty() {
-        return Ok(None);
+/// The product menu: one row per title and kind, so a drink sold in several markets
+/// is one row. A title sold in a single market shows its SKU and price, since there
+/// is no market step to show them later.
+pub fn choose_group(groups: &[&[Target]]) -> Result<Nav<usize>> {
+    let mut rows: Vec<String> = groups.iter().map(|g| group_line(g)).collect();
+    rows.push(BACK.to_string());
+    Ok(nav(pick("Which product?", &rows, 0)?, groups.len()))
+}
+
+fn group_line(group: &[Target]) -> String {
+    match group {
+        [only] => target_line(only),
+        [first, ..] => format!(
+            "{:<24} {:<7} {} markets",
+            truncate(&first.product.title, 24),
+            truncate(&first.product.kind, 7),
+            group.len()
+        ),
+        [] => String::new(),
     }
-    let items: Vec<String> = targets.iter().map(target_line).collect();
-    Ok(Some(pick("Which product?", &items, 0)?))
+}
+
+/// The market of a title, with its SKU and price. Only asked when the title is sold in
+/// more than one.
+pub fn choose_market(group: &[Target]) -> Result<Nav<usize>> {
+    let title = group.first().map_or("", |t| t.product.title.as_str());
+    let mut rows: Vec<String> = group.iter().map(target_line).collect();
+    rows.push(BACK.to_string());
+    Ok(nav(
+        pick(&format!("Which market for {title}?"), &rows, 0)?,
+        group.len(),
+    ))
 }
 
 /// The delivery frequency of a product that has no subscription yet, defaulting to
 /// its shortest interval.
-pub fn choose_target_plan<'a>(
-    catalogue: &'a Catalogue,
-    target: &Target,
-) -> Result<Option<&'a Plan>> {
-    let plans = catalogue.subscription_plans_for(Some(&target.product.product_id()));
-    if plans.is_empty() {
-        return Ok(None);
-    }
-    let items: Vec<String> = plans.iter().map(|p| p.short_interval()).collect();
-    let chosen = pick(
-        &format!("Delivery frequency for {}", target.product.title),
-        &items,
-        0,
-    )?;
-    Ok(Some(plans[chosen]))
+pub fn choose_new_plan(title: &str, plans: &[&Plan]) -> Result<Nav<usize>> {
+    let mut rows: Vec<String> = plans.iter().map(|p| p.short_interval()).collect();
+    rows.push(BACK.to_string());
+    Ok(nav(
+        pick(&format!("Delivery frequency for {title}"), &rows, 0)?,
+        plans.len(),
+    ))
 }
 
 /// A quantity for a subscription that does not exist yet: there is no current value
-/// to leave alone, so the default of 1 is a real answer rather than "unchanged".
-pub fn ask_new_quantity() -> Result<u32> {
-    let quantity: u32 = ask("How many per delivery", Some(1u32))?;
-    Ok(quantity.max(1))
+/// to leave alone, so the default of 1 is a real answer rather than "unchanged". Zero
+/// is not a quantity, so it goes back.
+pub fn ask_new_quantity() -> Result<Nav<u32>> {
+    let quantity: u32 = ask("How many per delivery (0 to go back)", Some(1u32))?;
+    Ok(if quantity == 0 {
+        Nav::Back
+    } else {
+        Nav::Pick(quantity)
+    })
 }
 
-/// The date of the first delivery. The caller passes the next delivery already queued
-/// at the chosen address, so the default joins a box that ships. Returns `None` when
-/// the user leaves it blank.
-pub fn ask_first_delivery(default: Option<&str>) -> Result<Option<String>> {
-    let theme = theme();
-    let mut input = Input::<String>::with_theme(&theme).with_prompt("First delivery (YYYY-MM-DD)");
+/// The date of the first delivery. `default` is the next delivery already queued at the
+/// chosen address, so the default joins a box that ships.
+pub fn ask_first_delivery(default: Option<&str>) -> Result<Nav<String>> {
+    let mut rows: Vec<String> = Vec::new();
     if let Some(date) = default {
-        input = input.default(date.to_string());
+        rows.push(format!("{date} · next queued delivery"));
     }
-    let date: String = input
+    rows.push("Another date…".to_string());
+    rows.push(BACK.to_string());
+    let index = pick("First delivery", &rows, 0)?;
+    if index == rows.len() - 1 {
+        return Ok(Nav::Back);
+    }
+    if let (Some(date), 0) = (default, index) {
+        return Ok(Nav::Pick(date.to_string()));
+    }
+    let date: String = Input::<String>::with_theme(&theme())
+        .with_prompt("Date (YYYY-MM-DD)")
+        .allow_empty(false)
         .interact_text_on(&term())
         .context("this needs an interactive terminal")?;
-    let date = date.trim().to_string();
-    Ok(if date.is_empty() { None } else { Some(date) })
+    Ok(Nav::Pick(date.trim().to_string()))
 }
 
 /// Returns the picked plan, or `None` when the user backs out.
@@ -425,6 +469,13 @@ mod tests {
             !rendered.contains("89.48"),
             "only the store's own currency, not every presentment price: {rendered}"
         );
+    }
+
+    #[test]
+    fn the_row_after_the_options_is_back() {
+        assert!(matches!(nav(0, 2), Nav::Pick(0)));
+        assert!(matches!(nav(1, 2), Nav::Pick(1)));
+        assert!(matches!(nav(2, 2), Nav::Back));
     }
 
     #[test]

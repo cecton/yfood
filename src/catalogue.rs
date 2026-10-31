@@ -107,6 +107,28 @@ pub fn targets<'a>(products: &'a [Product], catalogue: &'a Catalogue) -> Vec<Tar
     targets
 }
 
+/// Splits sorted targets into one group per title and kind: the markets a drink is
+/// sold in. `targets` sorts by kind and title before SKU, so each group is a run of
+/// neighbours.
+pub fn title_groups<'t, 'a>(targets: &'t [Target<'a>]) -> Vec<&'t [Target<'a>]> {
+    let same_title = |a: &Target, b: &Target| {
+        a.product.kind == b.product.kind
+            && a.product.title.to_lowercase() == b.product.title.to_lowercase()
+    };
+    let mut groups = Vec::new();
+    let mut start = 0;
+    while start < targets.len() {
+        let end = start
+            + targets[start..]
+                .iter()
+                .take_while(|t| same_title(t, &targets[start]))
+                .count();
+        groups.push(&targets[start..end]);
+        start = end;
+    }
+    groups
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,6 +278,34 @@ mod target_tests {
             menu,
             ["Drink/002_NL", "Drink/sku-333", "Powder/40002b"],
             "drinks before powders, same title ordered by SKU"
+        );
+    }
+
+    #[test]
+    fn the_markets_of_one_title_and_kind_form_one_group() {
+        let catalogue = Catalogue::new(vec![
+            plan(1, "111", 4),
+            plan(2, "222", 4),
+            plan(3, "333", 4),
+            plan(4, "444", 4),
+        ]);
+        let mut nl = product_with(111, "Classic Choco");
+        nl["variants"][0]["sku"] = serde_json::json!("002_NL");
+        let mut de = product_with(222, "Classic Choco");
+        de["variants"][0]["sku"] = serde_json::json!("002_DE");
+        let mut powder = product_with(333, "Classic Choco");
+        powder["type"] = serde_json::json!("Powder");
+        let other = product_with(444, "Vanilla");
+        let products = [nl, de, powder, other].map(product);
+        let targets = targets(&products, &catalogue);
+        let groups: Vec<Vec<&str>> = title_groups(&targets)
+            .iter()
+            .map(|g| g.iter().map(|t| t.variant.sku().unwrap_or("-")).collect())
+            .collect();
+        assert_eq!(
+            groups,
+            [vec!["002_DE", "002_NL"], vec!["sku-444"], vec!["sku-333"]],
+            "the drink's two markets share a row; the powder with the same title does not"
         );
     }
 }
