@@ -114,7 +114,27 @@ pub fn choose_action(sub: &Subscription) -> Result<Action> {
     )
 }
 
-pub fn choose_subscription(subs: &[Subscription]) -> Result<Option<usize>> {
+/// Orders the subscription menu: active first, then by next delivery date, then
+/// alphabetically by product title. Within a group, a subscription without a
+/// next date — a cancelled one usually has none — sorts last, the same
+/// convention `next_queued` uses for undated charges. The list is sorted here,
+/// not where it is fetched, because it is refetched after every action and the
+/// menu is the one consumer that cares about the order.
+fn sort_for_menu(subs: &mut [Subscription]) {
+    subs.sort_by_key(|s| {
+        (
+            !s.is_active(),
+            s.next_charge_scheduled_at.is_none(),
+            s.next_charge_scheduled_at.clone(),
+            s.title().to_lowercase(),
+        )
+    });
+}
+
+/// The menu shows the list in [`sort_for_menu`] order and returns the index
+/// into that same (now sorted) slice, so the caller can index it directly.
+pub fn choose_subscription(subs: &mut [Subscription]) -> Result<Option<usize>> {
+    sort_for_menu(subs);
     let mut items: Vec<String> = subs.iter().map(subscription_line).collect();
     items.push("Quit".to_string());
     let chosen = pick("Subscriptions", &items, 0)?;
@@ -214,6 +234,40 @@ pub fn error(msg: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_sorts_active_first_then_date_then_title() {
+        fn sub(status: &str, title: &str, next: Option<&str>) -> Subscription {
+            serde_json::from_value(serde_json::json!({
+                "id": 1,
+                "status": status,
+                "product_title": title,
+                "order_interval_frequency": 2,
+                "order_interval_unit": "weeks",
+                "next_charge_scheduled_at": next,
+            }))
+            .unwrap()
+        }
+        // Each fixture defeats one wrong ordering: the cancelled one is the
+        // earliest by date, Zucchini beats apple and Berry by date but loses on
+        // title, and the lowercase `apple` only comes before `Berry` when the
+        // comparison ignores case.
+        let mut subs = vec![
+            sub("active", "Vanilla", Some("2026-12-01")),
+            sub("cancelled", "Coconut", Some("2026-10-01")),
+            sub("active", "Apple", None),
+            sub("active", "Berry", Some("2026-11-02")),
+            sub("active", "apple", Some("2026-11-02")),
+            sub("active", "Zucchini", Some("2026-11-01")),
+        ];
+        sort_for_menu(&mut subs);
+        let titles: Vec<&str> = subs.iter().map(|s| s.title()).collect();
+        assert_eq!(
+            titles,
+            ["Zucchini", "apple", "Berry", "Vanilla", "Apple", "Coconut"],
+            "actives by next date then title, undated last, cancelled after all actives"
+        );
+    }
 
     #[test]
     fn truncates_long_titles_on_char_boundaries() {

@@ -57,7 +57,7 @@ fn run() -> Result<()> {
             return Ok(());
         }
 
-        let Some(index) = ui::choose_subscription(&subs)? else {
+        let Some(index) = ui::choose_subscription(&mut subs)? else {
             return Ok(());
         };
         let sub = subs[index].clone();
