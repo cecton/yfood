@@ -37,17 +37,18 @@ fn run() -> Result<()> {
 
     // The live subscription list, then the queued deliveries and the plan catalogue.
     // The catalogue is fetched whole — including the one-time plans a new
-    // subscription can offer — and lives in memory from here on. Addresses and
-    // products are only needed to create a subscription, so they are fetched the
-    // first time that is asked for: `/product_search` is nearly a megabyte, and most
-    // runs never add anything.
+    // subscription can offer — and lives in memory from here on. The products are
+    // fetched once as well: the menus mark out-of-stock rows from them, and that
+    // snapshot lasts the session. Addresses are only needed to create a subscription,
+    // so they are fetched the first time that is asked for.
     let mut subs = client.subscriptions()?;
     // Queued deliveries, needed to skip one: Recharge skips a line on a charge,
     // not a date on a subscription.
     let mut charges = client.charges()?;
     let catalogue = Catalogue::new(client.plans()?);
+    let products = client.products()?;
+    let stock = catalogue::stock_by_variant(&products);
     let mut addresses: Option<Vec<Address>> = None;
-    let mut products: Option<Vec<Product>> = None;
 
     loop {
         ensure_session(&session)?;
@@ -58,14 +59,11 @@ fn run() -> Result<()> {
             catalogue.total(),
         );
 
-        let index = match ui::choose_subscription(&mut subs)? {
+        let index = match ui::choose_subscription(&mut subs, &stock)? {
             Choice::Quit => return Ok(()),
             Choice::NewSubscription => {
                 if addresses.is_none() {
                     addresses = Some(client.addresses()?);
-                }
-                if products.is_none() {
-                    products = Some(client.products()?);
                 }
                 add_subscription(
                     &client,
@@ -73,7 +71,7 @@ fn run() -> Result<()> {
                     &subs,
                     &charges,
                     addresses.as_deref().unwrap_or_default(),
-                    products.as_deref().unwrap_or_default(),
+                    &products,
                 )?;
                 // A creation adds a line to a queued delivery as well as a
                 // subscription; both lists have to be refetched.
@@ -515,6 +513,8 @@ fn open_portal(client: &Client) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
 
     fn charge(id: u64, status: &str, at: &str, subs: &[u64]) -> Charge {
@@ -746,7 +746,7 @@ mod tests {
         // first subscription" unreachable exactly where it was needed most. The two
         // rows after the (empty) list are the entry and Quit.
         let mut subs: Vec<Subscription> = Vec::new();
-        let (rows, new_at) = ui::subscription_menu(&mut subs);
+        let (rows, new_at) = ui::subscription_menu(&mut subs, &HashMap::new());
         assert_eq!(new_at, 0, "no subscriptions, so the entry comes first");
         assert_eq!(rows.len(), 2, "the entry, then Quit");
         assert!(rows[new_at].contains("New subscription"));
@@ -756,7 +756,7 @@ mod tests {
              "order_interval_unit": "week"}
         ]))
         .unwrap();
-        let (rows, new_at) = ui::subscription_menu(&mut subs);
+        let (rows, new_at) = ui::subscription_menu(&mut subs, &HashMap::new());
         assert_eq!(new_at, 1, "the entry sits directly below the list");
         assert_eq!(rows.len(), 3);
         assert!(rows[2].contains("Quit"));

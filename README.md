@@ -74,10 +74,10 @@ login:  GET  yfood.com/tools/recurring/get-subscription-access   → identifier
 load:   GET  api.rechargeapps.com/subscriptions?limit=250&include=address
         GET  api.rechargeapps.com/charges?sort_by=scheduled_at-asc
         GET  api.rechargeapps.com/plans?limit=250                (×3 pages)
+        GET  api.rechargeapps.com/product_search?limit=250       (×1 page, 2021-01)
 menus:  no requests; the plan catalogue is indexed in memory by product
 skip:   POST api.rechargeapps.com/charges/<id>/skip  {"purchase_item_ids":[<sub id>]}
 add:    GET  api.rechargeapps.com/addresses                       (first use only)
-        GET  api.rechargeapps.com/product_search?limit=250        (first use only)
         POST api.rechargeapps.com/subscriptions?commit=true
 ```
 
@@ -88,18 +88,19 @@ Recharge groups the subscriptions shipping in the same box into a charge, and `P
 therefore skips the subscription's line on the queued charge, which moves it to the
 following delivery and leaves the rest of the box untouched.
 
-Creating a subscription needs two more payloads, both fetched the first time the
-menu entry is used rather than at startup. `/addresses` supplies the `address_id`
-the create call insists on. `/product_search` supplies the Shopify variant ids, and
-is the one endpoint that does not answer on the pinned API version: it needs
-`X-Recharge-Version: 2021-01`, paginates with `page` and `has_more` instead of a
-cursor, and returns nearly a megabyte. A product is offered when the store publishes
+Creating a subscription needs `/addresses` for the `address_id` the create call
+insists on, fetched the first time the menu entry is used. `/product_search` supplies
+the Shopify variant ids; it is fetched at startup, since the menus mark out-of-stock
+rows from it. It is the one endpoint that does not answer on the pinned API version:
+it needs `X-Recharge-Version: 2021-01`, paginates with `page` and `has_more` instead
+of a cursor, and returns nearly a megabyte. The stock flag is a snapshot from
+startup. A product is offered when the store publishes
 it, Recharge carries it, it is not tagged `hide-in-recharge`, and the plan catalogue
 has a subscription plan for it — 90 products for the store this was built against.
-Its `available_country_codes` and a variant's `available` are storefront signals,
-not shipping rules — the account this was written against receives products listed
-as `["DE"]` only — so neither is used as a filter. Titles repeat across kinds and
-markets, so the menu shows the SKU too.
+A variant's `available` flag marks a row "out of stock" in the product menu and on
+an active subscription; it is not a filter. `available_country_codes` is not used at
+all: the account this was written against receives products listed as `["DE"]`
+only. Titles repeat across kinds and markets, so the menu shows the SKU too.
 
 The create body carries the plan id *and* the plan's interval. Recharge does not
 validate `plan_id`, and an id it does not recognise is dropped without an error,

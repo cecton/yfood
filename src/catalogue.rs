@@ -107,6 +107,17 @@ pub fn targets<'a>(products: &'a [Product], catalogue: &'a Catalogue) -> Vec<Tar
     targets
 }
 
+/// Whether each variant is in stock, keyed by Shopify variant id, so a subscription
+/// can be matched to its variant. A variant without an `available` flag is left out,
+/// and so shows no marker.
+pub fn stock_by_variant(products: &[Product]) -> HashMap<String, bool> {
+    products
+        .iter()
+        .flat_map(|p| p.variants.iter())
+        .filter_map(|v| v.available.map(|available| (v.id.to_string(), available)))
+        .collect()
+}
+
 /// Splits sorted targets into one group per title and kind: the markets a drink is
 /// sold in. `targets` sorts by kind and title before SKU, so each group is a run of
 /// neighbours.
@@ -132,6 +143,23 @@ pub fn title_groups<'t, 'a>(targets: &'t [Target<'a>]) -> Vec<&'t [Target<'a>]> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stock_is_keyed_by_variant_id_and_skips_variants_without_a_flag() {
+        let products: Vec<Product> = serde_json::from_value(serde_json::json!([
+            { "external_product_id": 1, "variants": [
+                { "id": 10, "available": false },
+                { "id": 11 }
+            ]},
+            { "external_product_id": 2, "variants": [{ "id": 20, "available": true }]}
+        ]))
+        .unwrap();
+        let stock = stock_by_variant(&products);
+        assert_eq!(stock.len(), 2);
+        assert_eq!(stock.get("10"), Some(&false));
+        assert_eq!(stock.get("20"), Some(&true));
+        assert_eq!(stock.get("11"), None);
+    }
 
     fn plan(id: u64, kind: &str, product: &str, freq: Option<i64>) -> Plan {
         serde_json::from_value(serde_json::json!({

@@ -1,9 +1,14 @@
+use std::collections::HashMap;
+
 use anyhow::{Context, Result};
 use console::Term;
 use dialoguer::{Confirm, Input, Select, theme::ColorfulTheme};
 
 use crate::catalogue::{Catalogue, Target};
 use crate::models::{Address, Plan, Subscription};
+
+/// The label on a row whose variant the store reports as not in stock.
+const OUT_OF_STOCK: &str = "out of stock";
 
 fn theme() -> ColorfulTheme {
     ColorfulTheme::default()
@@ -47,12 +52,14 @@ where
         .context("this needs an interactive terminal")
 }
 
-pub fn subscription_line(sub: &Subscription) -> String {
+/// `stock` is keyed by variant id (see `catalogue::stock_by_variant`). Only an active
+/// subscription is marked: a cancelled one will not ship, so its stock is irrelevant.
+pub fn subscription_line(sub: &Subscription, stock: &HashMap<String, bool>) -> String {
     let next = sub
         .next_charge_scheduled_at
         .clone()
         .unwrap_or_else(|| "—".into());
-    format!(
+    let line = format!(
         "{:<5} {:<20} {:>2}× / {:<7} next {:<10} {}",
         sub.id,
         truncate(sub.title(), 20),
@@ -60,7 +67,17 @@ pub fn subscription_line(sub: &Subscription) -> String {
         sub.interval(),
         next,
         sub.status
-    )
+    );
+    let out_of_stock = sub.is_active()
+        && sub
+            .variant_id()
+            .and_then(|id| stock.get(id))
+            .is_some_and(|available| !available);
+    if out_of_stock {
+        format!("{line}  {OUT_OF_STOCK}")
+    } else {
+        line
+    }
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -143,10 +160,13 @@ pub enum Choice {
 /// The rows of the subscription menu and the index of the "New subscription" entry,
 /// which is the list length. Split out from [`choose_subscription`] so the shape can
 /// be tested without a terminal.
-pub fn subscription_menu(subs: &mut [Subscription]) -> (Vec<String>, usize) {
+pub fn subscription_menu(
+    subs: &mut [Subscription],
+    stock: &HashMap<String, bool>,
+) -> (Vec<String>, usize) {
     sort_for_menu(subs);
     let count = subs.len();
-    let mut rows: Vec<String> = subs.iter().map(subscription_line).collect();
+    let mut rows: Vec<String> = subs.iter().map(|s| subscription_line(s, stock)).collect();
     rows.push("New subscription…".to_string());
     rows.push("Quit".to_string());
     (rows, count)
@@ -156,8 +176,11 @@ pub fn subscription_menu(subs: &mut [Subscription]) -> (Vec<String>, usize) {
 /// that same (now sorted) slice, so the caller can index it directly. "New
 /// subscription" and "Quit" are appended after the list, so an account with no
 /// subscriptions still has something to pick.
-pub fn choose_subscription(subs: &mut [Subscription]) -> Result<Choice> {
-    let (rows, count) = subscription_menu(subs);
+pub fn choose_subscription(
+    subs: &mut [Subscription],
+    stock: &HashMap<String, bool>,
+) -> Result<Choice> {
+    let (rows, count) = subscription_menu(subs, stock);
     let prompt = if count == 0 {
         "No subscriptions yet"
     } else {
@@ -208,13 +231,18 @@ pub fn target_line(target: &Target) -> String {
         (Some(price), None) => price.to_string(),
         _ => "-".to_string(),
     };
-    format!(
+    let line = format!(
         "{:<24} {:<7} {:<12} {:>10}",
         truncate(&target.product.title, 24),
         truncate(&target.product.kind, 7),
         target.variant.sku().unwrap_or("-"),
         price
-    )
+    );
+    if target.variant.available == Some(false) {
+        format!("{line}  {OUT_OF_STOCK}")
+    } else {
+        line
+    }
 }
 
 /// The product menu: one row per title and kind, so a drink sold in several markets
@@ -492,5 +520,54 @@ mod tests {
             rendered.contains(" - "),
             "missing values render as -: {rendered}"
         );
+    }
+
+    #[test]
+    fn only_a_variant_reported_out_of_stock_is_marked() {
+        let sold_out = product(
+            "Fruity Strawberry",
+            "Drink",
+            serde_json::json!({"id": 2, "sku": "60002_NL", "available": false}),
+        );
+        let in_stock = product(
+            "Fruity Strawberry",
+            "Drink",
+            serde_json::json!({"id": 3, "sku": "60002_DE", "available": true}),
+        );
+        let unknown = product(
+            "Fruity Strawberry",
+            "Drink",
+            serde_json::json!({"id": 4, "sku": "60002_AT"}),
+        );
+        let line = |p: &crate::models::Product| {
+            target_line(&Target {
+                product: p,
+                variant: p.variant().unwrap(),
+            })
+        };
+        assert!(
+            line(&sold_out).ends_with(OUT_OF_STOCK),
+            "{}",
+            line(&sold_out)
+        );
+        assert!(!line(&in_stock).contains(OUT_OF_STOCK));
+        assert!(!line(&unknown).contains(OUT_OF_STOCK));
+    }
+
+    #[test]
+    fn a_subscription_is_marked_only_while_active_and_out_of_stock() {
+        let mut stock = HashMap::new();
+        stock.insert("47997692674360".to_string(), false);
+        let sub = |status: &str| -> Subscription {
+            serde_json::from_value(serde_json::json!({
+                "id": 1, "status": status, "product_title": "Fruity Strawberry",
+                "order_interval_frequency": 6, "order_interval_unit": "week",
+                "external_variant_id": { "ecommerce": "47997692674360" }
+            }))
+            .unwrap()
+        };
+        assert!(subscription_line(&sub("active"), &stock).ends_with(OUT_OF_STOCK));
+        assert!(!subscription_line(&sub("cancelled"), &stock).contains(OUT_OF_STOCK));
+        assert!(!subscription_line(&sub("active"), &HashMap::new()).contains(OUT_OF_STOCK));
     }
 }

@@ -25,6 +25,8 @@ pub struct Subscription {
     pub cancelled_at: Option<String>,
     #[serde(default)]
     pub external_product_id: Option<ExternalId>,
+    #[serde(default)]
+    pub external_variant_id: Option<ExternalId>,
 }
 
 impl Subscription {
@@ -49,6 +51,11 @@ impl Subscription {
 
     pub fn product_id(&self) -> Option<&str> {
         self.external_product_id.as_ref().and_then(ExternalId::id)
+    }
+
+    /// The Shopify variant id, the key the stock lookup is indexed by.
+    pub fn variant_id(&self) -> Option<&str> {
+        self.external_variant_id.as_ref().and_then(ExternalId::id)
     }
 
     pub fn is_active(&self) -> bool {
@@ -251,11 +258,11 @@ pub struct AddressPage {
 /// nearly a megabyte of descriptions, images, metafields, tax codes and prices in a
 /// dozen currencies.
 ///
-/// Two fields are deliberately absent. `available_country_codes` and a variant's
-/// `available` look like shipping rules and are not: the account this tool was
-/// written against takes deliveries of products whose country list is `["DE"]` only,
-/// and a product on sale in the NL store reports `available: false`. Filtering on
-/// either hides products the customer already receives.
+/// `available_country_codes` is deliberately absent. It looks like a shipping rule and
+/// is not: the account this tool was written against takes deliveries of products
+/// whose country list is `["DE"]` only. A variant's `available` is read, but only to
+/// mark a row as out of stock; filtering on it would hide products the customer
+/// already receives, since a product on sale in the NL store reports `available: false`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Product {
     pub external_product_id: u64,
@@ -305,6 +312,10 @@ pub struct Variant {
     pub sku: Option<String>,
     #[serde(default)]
     pub is_deleted: bool,
+    /// Whether the variant is in stock, as the store reports it. `None` when the
+    /// payload carries no flag.
+    #[serde(default)]
+    pub available: Option<bool>,
     #[serde(default)]
     pub prices: Prices,
 }
