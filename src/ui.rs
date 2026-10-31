@@ -167,18 +167,25 @@ pub fn ask_quantity(current: u32) -> Result<Option<u32>> {
     Ok(if qty == current { None } else { Some(qty) })
 }
 
-pub fn ask_cancel_reason() -> Result<String> {
-    let reason: String = ask(
-        "Reason (sent to yfood)",
-        Some("No longer needed".to_string()),
-    )?;
-    Ok(reason)
-}
-
-pub fn ask_skip_date(suggested: Option<&str>) -> Result<Option<String>> {
-    let default = suggested.map(str::to_string);
-    let date: String = ask("New date for the next delivery (YYYY-MM-DD)", default)?;
-    Ok(Some(date))
+/// Returns `None` when the user leaves it blank, meaning "do not cancel".
+///
+/// The usual reason is prefilled as initial text rather than as a dialoguer
+/// default: a default would be returned on an empty line, so blank could never
+/// mean "back out". Erasing the text leaves the prompt blank and aborts.
+pub fn ask_cancel_reason() -> Result<Option<String>> {
+    let theme = theme();
+    let reason: String = Input::with_theme(&theme)
+        .with_prompt("Reason (sent to yfood)")
+        .with_initial_text("No longer needed")
+        .allow_empty(true)
+        .interact_text_on(&term())
+        .context("this needs an interactive terminal")?;
+    let reason = reason.trim().to_string();
+    Ok(if reason.is_empty() {
+        None
+    } else {
+        Some(reason)
+    })
 }
 
 pub fn confirm_change(before: &str, after: &str) -> Result<bool> {

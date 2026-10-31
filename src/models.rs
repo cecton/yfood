@@ -132,13 +132,54 @@ pub struct PlanPage {
     pub plans: Vec<Plan>,
 }
 
-/// Response of `POST /subscriptions/{id}/charges/skip`. Only the shape is checked;
-/// the queued charge itself is not displayed.
+/// A scheduled (or past) delivery. Skipping happens at this level, not on the
+/// subscription: a queued charge groups the subscriptions that ship together.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Charge {
+    pub id: u64,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub scheduled_at: Option<String>,
+    #[serde(default)]
+    pub line_items: Vec<LineItem>,
+}
+
+impl Charge {
+    /// The subscriptions riding on this charge.
+    pub fn subscription_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.line_items.iter().filter_map(|li| {
+            (li.purchase_item_type.as_deref() == Some("subscription"))
+                .then_some(li.purchase_item_id)
+                .flatten()
+        })
+    }
+
+    pub fn is_queued(&self) -> bool {
+        self.status.as_deref() == Some("queued")
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct LineItem {
+    #[serde(default)]
+    pub purchase_item_id: Option<u64>,
+    #[serde(default)]
+    pub purchase_item_type: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ChargePage {
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub charges: Vec<Charge>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ChargeEnvelope {
     #[serde(default)]
-    #[allow(dead_code)]
-    pub charge: Option<serde_json::Value>,
+    pub charge: Option<Charge>,
 }
 
 #[derive(Debug, Deserialize)]

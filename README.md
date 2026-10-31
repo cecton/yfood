@@ -13,7 +13,8 @@ storefront API with the resulting one-hour access token.
 - List all your subscriptions: product, quantity, interval, next delivery, status.
 - Change how often a subscription is delivered.
 - Change the quantity.
-- Skip the next delivery to a date of your choice.
+- Skip a subscription's line on the next queued delivery; the others shipping
+  in the same box are left alone.
 - Cancel, or reactivate, a subscription.
 - Open the full Recharge customer portal in your browser for everything else.
 
@@ -67,12 +68,20 @@ login:  GET  yfood.com/tools/recurring/get-subscription-access   → identifier
         POST …/…entercodefrommessage_step3/                      → portal token
         POST admin.rechargeapps.com/customers/<hash>/access      → access token
 load:   GET  api.rechargeapps.com/subscriptions?limit=250&include=address
+        GET  api.rechargeapps.com/charges?sort_by=scheduled_at-asc
         GET  api.rechargeapps.com/plans?limit=250                (×3 pages)
 menus:  no requests; the plan catalogue is indexed in memory by product
+skip:   POST api.rechargeapps.com/charges/<id>/skip  {"purchase_item_ids":[<sub id>]}
 ```
 
 The whole plan catalogue is fetched once and kept in memory, so frequency menus
 are instant and a future "add a subscription" screen needs no extra round trip.
+Skipping is the one operation that does not act on a subscription. Recharge groups
+the subscriptions shipping in the same box into a charge, and `POST
+/subscriptions/<id>/charges/skip` answers `422` once such a charge exists. The tool
+therefore skips the subscription's line on the queued charge, which moves it to the
+following delivery and leaves the rest of the box untouched.
+
 Every request sends `X-Recharge-Version: 2021-11`, which pins the response shape
 (decimal strings for prices, integer frequencies, `YYYY-MM-DD` dates, lowercase
 statuses). Pagination uses Recharge's cursor form, which forbids any parameter

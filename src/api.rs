@@ -2,7 +2,8 @@ use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 
 use crate::models::{
-    API_VERSION, ChargeEnvelope, Plan, PlanPage, PortalAccess, Subscription, SubscriptionPage,
+    API_VERSION, Charge, ChargeEnvelope, ChargePage, Plan, PlanPage, PortalAccess, Subscription,
+    SubscriptionPage,
 };
 
 pub const API_BASE: &str = "https://api.rechargeapps.com";
@@ -175,13 +176,28 @@ impl Client {
             .context("the subscription was not returned")
     }
 
-    pub fn skip_next_charge(&self, id: u64, date: &str) -> Result<()> {
-        let _: ChargeEnvelope = self.send(
+    /// The queued deliveries. Skipping works on these, not on subscriptions.
+    pub fn charges(&self) -> Result<Vec<Charge>> {
+        self.paginate(
+            &format!("{API_BASE}/charges"),
+            &[("sort_by", "scheduled_at-asc")],
+            |p: ChargePage| (p.charges, p.next_cursor),
+        )
+    }
+
+    /// Skips one subscription's line on a queued charge.
+    ///
+    /// `POST /subscriptions/{id}/charges/skip` is not it: when a charge is already
+    /// queued for that subscription Recharge answers `422 "A charge already exists
+    /// for this item. Please use the skip existing charge endpoint instead"`. The
+    /// existing-charge endpoint takes charge and purchase-item ids.
+    pub fn skip_charge_item(&self, charge_id: u64, subscription_id: u64) -> Result<Charge> {
+        let resp: ChargeEnvelope = self.send(
             "POST",
-            &format!("{API_BASE}/subscriptions/{id}/charges/skip"),
-            Some(serde_json::json!({ "date": date, "subscription_id": id.to_string() })),
+            &format!("{API_BASE}/charges/{charge_id}/skip"),
+            Some(serde_json::json!({ "purchase_item_ids": [subscription_id] })),
         )?;
-        Ok(())
+        resp.charge.context("the charge was not returned")
     }
 
     pub fn cancel(&self, id: u64, reason: &str) -> Result<Subscription> {
