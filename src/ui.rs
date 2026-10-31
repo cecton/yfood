@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result};
+use chrono::NaiveDate;
 use console::Term;
-use dialoguer::{Confirm, Input, Select, theme::ColorfulTheme};
+use dialoguer::{Confirm, Input, MultiSelect, Select, theme::ColorfulTheme};
 
 use crate::catalogue::{Catalogue, Target};
 use crate::models::{Address, Plan, Subscription};
@@ -96,6 +97,7 @@ pub enum Action {
     Quantity,
     Address,
     Skip,
+    Reschedule,
     Swap,
     Cancel,
     Activate,
@@ -103,8 +105,8 @@ pub enum Action {
     Back,
 }
 
-/// The rows of the action menu, each with the action it runs. Swapping and cancelling
-/// only make sense on an active subscription.
+/// The rows of the action menu, each with the action it runs. Rescheduling, swapping
+/// and cancelling only make sense on an active subscription.
 pub fn action_menu(sub: &Subscription) -> Vec<(String, Action)> {
     let mut rows = vec![
         (
@@ -119,6 +121,14 @@ pub fn action_menu(sub: &Subscription) -> Vec<(String, Action)> {
         ("Skip the next delivery".to_string(), Action::Skip),
     ];
     if sub.is_active() {
+        let now = sub.next_charge_scheduled_at.as_deref().unwrap_or("—");
+        rows.insert(
+            4,
+            (
+                format!("Reschedule the next delivery (now {now})"),
+                Action::Reschedule,
+            ),
+        );
         rows.push(("Swap the product".to_string(), Action::Swap));
         rows.push(("Cancel this subscription".to_string(), Action::Cancel));
     } else {
@@ -161,16 +171,18 @@ fn sort_for_menu(subs: &mut [Subscription]) {
 }
 
 /// What the top-level menu resolves to. The list of subscriptions is no longer the
-/// only way out of the program, so the caller has to be told which of the three.
+/// only way out of the program, so the caller has to be told which of the four.
 pub enum Choice {
     /// An index into the slice `choose_subscription` sorted.
     Subscription(usize),
     NewSubscription,
+    Reschedule,
     Quit,
 }
 
 /// The rows of the subscription menu and the index of the "New subscription" entry,
-/// which is the list length. Split out from [`choose_subscription`] so the shape can
+/// which is the list length. "Reschedule deliveries…" follows it when there is an
+/// active subscription to move. Split out from [`choose_subscription`] so the shape can
 /// be tested without a terminal.
 pub fn subscription_menu(
     subs: &mut [Subscription],
@@ -180,14 +192,17 @@ pub fn subscription_menu(
     let count = subs.len();
     let mut rows: Vec<String> = subs.iter().map(|s| subscription_line(s, stock)).collect();
     rows.push("New subscription…".to_string());
+    if subs.iter().any(Subscription::is_active) {
+        rows.push("Reschedule deliveries…".to_string());
+    }
     rows.push("Quit".to_string());
     (rows, count)
 }
 
 /// The menu shows the list in [`sort_for_menu`] order and returns an index into
 /// that same (now sorted) slice, so the caller can index it directly. "New
-/// subscription" and "Quit" are appended after the list, so an account with no
-/// subscriptions still has something to pick.
+/// subscription", "Reschedule deliveries" and "Quit" are appended after the list, so
+/// an account with no subscriptions still has something to pick.
 pub fn choose_subscription(
     subs: &mut [Subscription],
     stock: &HashMap<String, bool>,
@@ -198,8 +213,10 @@ pub fn choose_subscription(
     } else {
         "Subscriptions"
     };
+    let reschedulable = rows.len() == count + 3;
     Ok(match pick(prompt, &rows, 0)? {
         i if i == count => Choice::NewSubscription,
+        i if i == count + 1 && reschedulable => Choice::Reschedule,
         i if i > count => Choice::Quit,
         i => Choice::Subscription(i),
     })
@@ -323,28 +340,63 @@ pub fn ask_new_quantity() -> Result<Nav<u32>> {
     })
 }
 
-/// The date of the first delivery. `default` is the next delivery already queued at the
-/// chosen address, so the default joins a box that ships.
-pub fn ask_first_delivery(default: Option<&str>) -> Result<Nav<String>> {
-    let mut rows: Vec<String> = Vec::new();
-    if let Some(date) = default {
-        rows.push(format!("{date} · next queued delivery"));
+/// Reads a `YYYY-MM-DD` date that is not before `today`.
+pub fn parse_date(input: &str, today: NaiveDate) -> Result<NaiveDate, String> {
+    let date = NaiveDate::parse_from_str(input.trim(), "%Y-%m-%d")
+        .map_err(|_| "Use the form YYYY-MM-DD, for example 2026-11-09".to_string())?;
+    if date < today {
+        return Err(format!("{date} is in the past"));
     }
+    Ok(date)
+}
+
+/// A date to pick, with the words that say why it is offered.
+pub struct DateOffer {
+    pub date: String,
+    pub reason: String,
+}
+
+/// Asks for a delivery date: the `offers` first, then "Another date…" for a typed one,
+/// which is re-asked until it parses and is not in the past. Back returns `Nav::Back`.
+pub fn ask_date(prompt: &str, offers: &[DateOffer]) -> Result<Nav<String>> {
+    let mut rows: Vec<String> = offers
+        .iter()
+        .map(|o| format!("{} · {}", o.date, o.reason))
+        .collect();
     rows.push("Another date…".to_string());
     rows.push(BACK.to_string());
-    let index = pick("First delivery", &rows, 0)?;
+    let index = pick(prompt, &rows, 0)?;
     if index == rows.len() - 1 {
         return Ok(Nav::Back);
     }
-    if let (Some(date), 0) = (default, index) {
-        return Ok(Nav::Pick(date.to_string()));
+    if let Some(offer) = offers.get(index) {
+        return Ok(Nav::Pick(offer.date.clone()));
     }
+    let today = chrono::Local::now().date_naive();
     let date: String = Input::<String>::with_theme(&theme())
         .with_prompt("Date (YYYY-MM-DD)")
         .allow_empty(false)
+        .validate_with(|input: &String| parse_date(input, today).map(|_| ()))
         .interact_text_on(&term())
         .context("this needs an interactive terminal")?;
-    Ok(Nav::Pick(date.trim().to_string()))
+    let date = parse_date(&date, today).map_err(anyhow::Error::msg)?;
+    Ok(Nav::Pick(date.format("%Y-%m-%d").to_string()))
+}
+
+/// Asks which of the active subscriptions to move. `rows` is one line per
+/// subscription, `preselected` the one ticked to start with. Returns the ticked
+/// indices, or `None` when the user backs out.
+pub fn choose_reschedule(
+    rows: &[String],
+    preselected: Option<usize>,
+) -> Result<Option<Vec<usize>>> {
+    let defaults: Vec<bool> = (0..rows.len()).map(|i| Some(i) == preselected).collect();
+    MultiSelect::with_theme(&theme())
+        .with_prompt("Which subscriptions? (space ticks, enter confirms, esc goes back)")
+        .items(rows)
+        .defaults(&defaults)
+        .interact_on_opt(&term())
+        .context("this needs an interactive terminal")
 }
 
 /// Returns the picked plan, or `None` when the user backs out.
@@ -436,6 +488,47 @@ pub fn error(msg: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_typed_date_must_parse_and_not_be_in_the_past() {
+        let today = NaiveDate::from_ymd_opt(2026, 10, 31).unwrap();
+        assert_eq!(
+            parse_date(" 2026-11-09 ", today),
+            Ok(NaiveDate::from_ymd_opt(2026, 11, 9).unwrap())
+        );
+        assert!(parse_date("2026-10-31", today).is_ok(), "today is allowed");
+        assert!(
+            parse_date("2026-10-30", today)
+                .unwrap_err()
+                .contains("past")
+        );
+        for bad in ["", "tomorrow", "09-11-2026", "2026-13-01", "2026-02-30"] {
+            assert!(parse_date(bad, today).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn rescheduling_is_offered_only_on_an_active_subscription() {
+        let sub = |status: &str| -> Subscription {
+            serde_json::from_value(serde_json::json!({
+                "id": 1, "status": status, "order_interval_frequency": 2,
+                "order_interval_unit": "weeks", "next_charge_scheduled_at": "2026-11-02"
+            }))
+            .unwrap()
+        };
+        let menu = action_menu(&sub("active"));
+        let at = menu
+            .iter()
+            .position(|(_, a)| *a == Action::Reschedule)
+            .unwrap();
+        assert_eq!(menu[at - 1].1, Action::Skip, "right after Skip");
+        assert!(menu[at].0.contains("now 2026-11-02"), "{}", menu[at].0);
+        assert!(
+            !action_menu(&sub("cancelled"))
+                .iter()
+                .any(|(_, a)| *a == Action::Reschedule)
+        );
+    }
 
     #[test]
     fn address_rows_mark_the_current_one() {

@@ -24,6 +24,11 @@ fn address_body(address_id: u64) -> serde_json::Value {
     serde_json::json!({ "address_id": address_id })
 }
 
+/// The reschedule call's body: the date, as `YYYY-MM-DD`.
+fn date_body(date: &str) -> serde_json::Value {
+    serde_json::json!({ "date": date })
+}
+
 /// The swap call's body. No `quantity`: leaving it out keeps the current one. The plan
 /// is the target product's own, since the old one belongs to a product no longer sold.
 fn swap_body(variant_id: &str, plan_id: u64) -> serde_json::Value {
@@ -259,6 +264,44 @@ impl Client {
             .context("the subscription was not returned")
     }
 
+    /// Sets the date of one subscription's next delivery. Recharge builds a box from the
+    /// subscriptions at an address that share a date, so moving some of them to a date
+    /// apart from the rest splits the box.
+    ///
+    /// A refusal is read as [`Client::create_subscription`] reads one: its reason is kept,
+    /// and only a `401` ends the session. Through [`to_session_end`] a `422` would end
+    /// it, and the caller could no longer report that one subscription and go on.
+    pub fn set_next_charge_date(&self, id: u64, date: &str) -> Result<Subscription> {
+        let mut resp = self
+            .agent
+            .post(&format!(
+                "{API_BASE}/subscriptions/{id}/set_next_charge_date"
+            ))
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .header("X-Recharge-Version", API_VERSION)
+            .header("X-Recharge-Access-Token", &self.token)
+            .header("Accept", "application/json")
+            .send_json(date_body(date))
+            .map_err(to_session_end)?;
+        let status = resp.status();
+        let text = resp
+            .body_mut()
+            .read_to_string()
+            .context("unexpected response body")?;
+        if !status.is_success() {
+            if status.as_u16() == 401 {
+                return Err(SessionEnd::Expired.into());
+            }
+            bail!("Recharge refused the date: {}", explain(&text));
+        }
+        let resp: SubscriptionEnvelope =
+            serde_json::from_str(&text).context("unexpected response body")?;
+        resp.subscription
+            .context("the subscription was not returned")
+    }
+
     /// The queued deliveries. Skipping works on these, not on subscriptions.
     pub fn charges(&self) -> Result<Vec<Charge>> {
         self.paginate(
@@ -389,6 +432,14 @@ mod tests {
                 "plan_id": 16435698,
                 "external_variant_id": { "ecommerce": "47997692674360" },
             })
+        );
+    }
+
+    #[test]
+    fn reschedule_body_carries_the_date() {
+        assert_eq!(
+            date_body("2026-11-09"),
+            serde_json::json!({ "date": "2026-11-09" })
         );
     }
 

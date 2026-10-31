@@ -21,6 +21,10 @@ storefront API with the resulting one-hour access token.
   marked in the list.
 - Skip a subscription's line on the next queued delivery; the others shipping
   in the same box are left alone.
+- Reschedule the next delivery of one or several active subscriptions to a date you
+  choose. A box is the subscriptions at an address that share a date, so moving some
+  of them apart from the rest splits it; the confirmation shows what stays behind.
+  Reachable from the subscription's menu, or as "Reschedule deliveries…" below the list.
 - Cancel, or reactivate, a subscription.
 - Open the full Recharge customer portal in your browser for everything else.
 
@@ -85,18 +89,22 @@ add:    GET  api.rechargeapps.com/addresses                       (first use onl
         POST api.rechargeapps.com/subscriptions?commit=true
 swap:   PUT  api.rechargeapps.com/subscriptions/<id>?commit=true  {"plan_id":<id>,"external_variant_id":{"ecommerce":"<id>"}}
 move:   POST api.rechargeapps.com/subscriptions/<id>/change_address  {"address_id":<id>}
+reschedule: POST api.rechargeapps.com/subscriptions/<id>/set_next_charge_date  {"date":"YYYY-MM-DD"}
 ```
 
 The whole plan catalogue is fetched once and kept in memory, so frequency menus
-are instant. Skipping is the one operation that does not act on a subscription.
-Recharge groups the subscriptions shipping in the same box into a charge, and `POST
+are instant. Skipping is the one operation that acts on a charge rather than on a
+subscription; rescheduling acts on the subscription, one call each, and Recharge rebuilds
+the boxes from the new dates. Batches only stay apart while their dates do: after a
+delivery each subscription advances by its own interval, so lines with different
+frequencies can land on the same day again. Recharge groups the subscriptions shipping in the same box into a charge, and `POST
 /subscriptions/<id>/charges/skip` answers `422` once such a charge exists. The tool
 therefore skips the subscription's line on the queued charge, which moves it to the
 following delivery and leaves the rest of the box untouched.
 
 Creating a subscription needs `/addresses` for the `address_id` the create call
-insists on, and moving one picks from the same list. It is fetched the first time
-either menu entry is used. `/product_search` supplies
+insists on, and moving one picks from the same list; rescheduling reads it to name the addresses
+in its summary. It is fetched the first time any of these is used. `/product_search` supplies
 the Shopify variant ids; it is fetched at startup, since the menus mark out-of-stock
 rows from it. It is the one endpoint that does not answer on the pinned API version:
 it needs `X-Recharge-Version: 2021-01`, paginates with `page` and `has_more` instead

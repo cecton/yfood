@@ -5,13 +5,16 @@ mod login;
 mod models;
 mod ui;
 
+use std::collections::BTreeMap;
+
 use anyhow::{Result, bail};
+use chrono::{Days, NaiveDate};
 
 use api::{Client, SessionEnd};
 use catalogue::{Catalogue, Target, targets, title_groups};
 use login::Session;
 use models::{Address, Charge, Plan, Product, Subscription};
-use ui::{Action, Choice, Nav};
+use ui::{Action, Choice, DateOffer, Nav};
 
 fn main() -> Result<()> {
     match run() {
@@ -39,8 +42,9 @@ fn run() -> Result<()> {
     // The catalogue is fetched whole — including the one-time plans a new
     // subscription can offer — and lives in memory from here on. The products are
     // fetched once as well: the menus mark out-of-stock rows from them, and that
-    // snapshot lasts the session. Addresses are only needed to create or move a
-    // subscription, so they are fetched the first time one of those is asked for.
+    // snapshot lasts the session. Addresses are only needed to create, move or
+    // reschedule a subscription (the reschedule summary names them), so they are
+    // fetched the first time one of those is asked for.
     let mut subs = client.subscriptions()?;
     // Queued deliveries, needed to skip one: Recharge skips a line on a charge,
     // not a date on a subscription.
@@ -76,6 +80,18 @@ fn run() -> Result<()> {
                 charges = client.charges()?;
                 continue;
             }
+            Choice::Reschedule => {
+                reschedule_deliveries(
+                    &client,
+                    &charges,
+                    &subs,
+                    cached_addresses(&client, &mut addresses)?,
+                    None,
+                )?;
+                subs = client.subscriptions()?;
+                charges = client.charges()?;
+                continue;
+            }
             Choice::Subscription(index) => index,
         };
         let sub = subs[index].clone();
@@ -88,6 +104,13 @@ fn run() -> Result<()> {
                 change_address(&client, cached_addresses(&client, &mut addresses)?, &sub)?
             }
             Action::Skip => skip_delivery(&client, &charges, &subs, &sub)?,
+            Action::Reschedule => reschedule_deliveries(
+                &client,
+                &charges,
+                &subs,
+                cached_addresses(&client, &mut addresses)?,
+                Some(sub.id),
+            )?,
             Action::Swap => swap_product(&client, &catalogue, &products, &sub)?,
             Action::Cancel => cancel(&client, &sub)?,
             Action::Activate => activate(&client, &sub)?,
@@ -238,7 +261,14 @@ fn add_subscription(
             // single address: picking the account's earliest date instead would open a
             // second box on the same day for the other address.
             Step::FirstDelivery => {
-                match ui::ask_first_delivery(next_delivery(charges, addresses[address].id))? {
+                let offers: Vec<DateOffer> = next_delivery(charges, addresses[address].id)
+                    .map(|date| DateOffer {
+                        date: date.to_string(),
+                        reason: "next queued delivery".to_string(),
+                    })
+                    .into_iter()
+                    .collect();
+                match ui::ask_date("First delivery", &offers)? {
                     Nav::Pick(date) => break date,
                     Nav::Back => None,
                 }
@@ -525,6 +555,222 @@ fn change_address(client: &Client, addresses: &[Address], sub: &Subscription) ->
         updated.title(),
         new.label()
     ));
+    Ok(())
+}
+
+/// The dates worth offering for a move: the deliveries already queued at the
+/// subscriptions' addresses (moving into one avoids opening a second box), then one and
+/// two weeks from `today`. Dates before `today` are left out.
+fn reschedule_offers(charges: &[Charge], address_ids: &[u64], today: NaiveDate) -> Vec<DateOffer> {
+    let mut offers: Vec<DateOffer> = Vec::new();
+    let mut queued: Vec<&str> = charges
+        .iter()
+        .filter(|c| c.is_queued())
+        .filter(|c| c.address_id.is_some_and(|a| address_ids.contains(&a)))
+        .filter_map(|c| c.scheduled_at.as_deref())
+        .filter(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok_and(|d| d >= today))
+        .collect();
+    queued.sort_unstable();
+    queued.dedup();
+    for date in queued {
+        offers.push(DateOffer {
+            date: date.to_string(),
+            reason: "a delivery is already queued then".to_string(),
+        });
+    }
+    for (weeks, reason) in [(1, "in 1 week"), (2, "in 2 weeks")] {
+        if let Some(date) = today.checked_add_days(Days::new(weeks * 7)) {
+            let date = date.format("%Y-%m-%d").to_string();
+            if !offers.iter().any(|o| o.date == date) {
+                offers.push(DateOffer {
+                    date,
+                    reason: reason.to_string(),
+                });
+            }
+        }
+    }
+    offers
+}
+
+/// Whether moving `sub` to `date` lands it in a box that is already queued that day at
+/// its address (other than the one it is in now).
+fn joins_existing_box(charges: &[Charge], sub: &Subscription, date: &str) -> bool {
+    let own = next_queued(charges, sub.id).map(|c| c.id);
+    charges
+        .iter()
+        .filter(|c| c.is_queued())
+        .filter(|c| Some(c.id) != own)
+        .filter(|c| c.address_id.is_some() && c.address_id == sub.address_id)
+        .any(|c| c.scheduled_at.as_deref() == Some(date))
+}
+
+/// What stays behind when the `moved` subscriptions leave their queued delivery: one
+/// line per delivery that keeps other lines, naming the ones `subs` can name and
+/// counting the rest.
+fn left_behind(charges: &[Charge], subs: &[Subscription], moved: &[u64]) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut seen: Vec<u64> = Vec::new();
+    for id in moved {
+        let Some(charge) = next_queued(charges, *id) else {
+            continue;
+        };
+        if seen.contains(&charge.id) {
+            continue;
+        }
+        seen.push(charge.id);
+        let (mut named, mut unnamed) = (Vec::new(), 0);
+        for item in &charge.line_items {
+            let sub_id = item.subscription_id();
+            if sub_id.is_some_and(|i| moved.contains(&i)) {
+                continue;
+            }
+            match sub_id.and_then(|i| subs.iter().find(|s| s.id == i)) {
+                Some(sub) => named.push(sub.title()),
+                None => unnamed += 1,
+            }
+        }
+        if named.is_empty() && unnamed == 0 {
+            continue;
+        }
+        let mut stays = named.join(", ");
+        if unnamed > 0 {
+            if stays.is_empty() {
+                stays = format!("{unnamed} other item(s)");
+            } else {
+                stays.push_str(&format!(" plus {unnamed} other item(s)"));
+            }
+        }
+        lines.push(format!(
+            "Staying on the {} delivery: {stays}.",
+            charge.scheduled_at.as_deref().unwrap_or("next")
+        ));
+    }
+    lines
+}
+
+/// The active subscriptions with a next date, one line per delivery: the date, the
+/// address when the account has several, and what ships.
+fn deliveries_by_date(subs: &[Subscription], addresses: &[Address]) -> Vec<String> {
+    let mut groups: BTreeMap<(&str, Option<u64>), Vec<&str>> = BTreeMap::new();
+    for sub in subs.iter().filter(|s| s.is_active()) {
+        if let Some(date) = sub.next_charge_scheduled_at.as_deref() {
+            groups
+                .entry((date, sub.address_id))
+                .or_default()
+                .push(sub.title());
+        }
+    }
+    groups
+        .into_iter()
+        .map(|((date, address_id), titles)| {
+            let place = match addresses.len() {
+                0 | 1 => String::new(),
+                _ => format!(
+                    " · {}",
+                    addresses
+                        .iter()
+                        .find(|a| Some(a.id) == address_id)
+                        .map_or_else(|| "(unknown address)".to_string(), Address::label)
+                ),
+            };
+            format!("{date}{place}: {}", titles.join(", "))
+        })
+        .collect()
+}
+
+/// Moves the next delivery of several subscriptions to one date. A box is the
+/// subscriptions at an address that share a date, so moving some of them apart from the
+/// rest is how it is split. `preselected` is the subscription ticked to start with.
+/// Each subscription is its own call: a failure is reported and the others still go.
+fn reschedule_deliveries(
+    client: &Client,
+    charges: &[Charge],
+    subs: &[Subscription],
+    addresses: &[Address],
+    preselected: Option<u64>,
+) -> Result<()> {
+    let active: Vec<&Subscription> = subs.iter().filter(|s| s.is_active()).collect();
+    if active.is_empty() {
+        ui::info("No active subscription to reschedule.");
+        return Ok(());
+    }
+    let rows: Vec<String> = active
+        .iter()
+        .map(|s| {
+            format!(
+                "{} · {} · next {}",
+                s.label(),
+                s.interval(),
+                s.next_charge_scheduled_at.as_deref().unwrap_or("—")
+            )
+        })
+        .collect();
+    let preselected = preselected.and_then(|id| active.iter().position(|s| s.id == id));
+    let Some(ticked) = ui::choose_reschedule(&rows, preselected)? else {
+        return Ok(());
+    };
+    if ticked.is_empty() {
+        ui::info("Nothing changed.");
+        return Ok(());
+    }
+    let chosen: Vec<&Subscription> = ticked.iter().map(|&i| active[i]).collect();
+
+    let address_ids: Vec<u64> = chosen.iter().filter_map(|s| s.address_id).collect();
+    let today = chrono::Local::now().date_naive();
+    let offers = reschedule_offers(charges, &address_ids, today);
+    let Nav::Pick(date) = ui::ask_date("Move the next delivery to", &offers)? else {
+        return Ok(());
+    };
+
+    let mut prompt = String::from("Reschedule:");
+    for sub in &chosen {
+        let from = sub.next_charge_scheduled_at.as_deref().unwrap_or("—");
+        prompt.push_str(&format!("\n  {}: {from} → {date}", sub.label()));
+        if joins_existing_box(charges, sub, &date) {
+            prompt.push_str(" (joins the box already scheduled that day)");
+        }
+    }
+    let moved: Vec<u64> = chosen.iter().map(|s| s.id).collect();
+    for line in left_behind(charges, subs, &moved) {
+        prompt.push_str(&format!("\n{line}"));
+    }
+    prompt.push_str(
+        "\nFollowing deliveries continue from the new date at each one's own frequency.\nGo ahead?",
+    );
+    if !ui::confirm_destructive(&prompt)? {
+        ui::info("Nothing changed.");
+        return Ok(());
+    }
+
+    let mut failed = 0;
+    for sub in &chosen {
+        match client.set_next_charge_date(sub.id, &date) {
+            Ok(updated) => ui::info(&format!(
+                "{} now ships on {}.",
+                updated.title(),
+                updated.next_charge_scheduled_at.as_deref().unwrap_or(&date)
+            )),
+            // A dead session fails every call after it as well.
+            Err(err) if err.downcast_ref::<SessionEnd>().is_some() => return Err(err),
+            Err(err) => {
+                failed += 1;
+                ui::error(&format!("{} was not moved: {err:#}", sub.label()));
+            }
+        }
+    }
+    if failed > 0 {
+        ui::error(&format!(
+            "{failed} of {} subscription(s) were not moved.",
+            chosen.len()
+        ));
+    }
+
+    // Show where everything ships now, so the split can be checked at a glance.
+    let now = client.subscriptions()?;
+    ui::info("Deliveries now:");
+    for line in deliveries_by_date(&now, addresses) {
+        ui::info(&format!("  {line}"));
+    }
     Ok(())
 }
 
@@ -887,6 +1133,122 @@ mod tests {
         );
     }
 
+    fn sub_at(id: u64, title: &str, date: &str, address: u64) -> Subscription {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "status": "active", "product_title": title,
+            "order_interval_frequency": 2, "order_interval_unit": "weeks",
+            "next_charge_scheduled_at": date, "address_id": address
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn offers_list_queued_dates_at_the_address_then_the_week_shortcuts() {
+        let today = NaiveDate::from_ymd_opt(2026, 10, 31).unwrap();
+        let charges = vec![
+            queued(1, "2026-11-07", 5),
+            queued(2, "2026-11-07", 5),
+            queued(3, "2026-10-01", 5),
+            queued(4, "2026-11-20", 6),
+        ];
+        let dates: Vec<String> = reschedule_offers(&charges, &[5], today)
+            .into_iter()
+            .map(|o| o.date)
+            .collect();
+        // The 7th is both queued and one week out, so it is offered once.
+        assert_eq!(dates, ["2026-11-07", "2026-11-14"]);
+    }
+
+    #[test]
+    fn a_move_into_a_box_already_queued_is_flagged() {
+        let charges = vec![
+            charge_at(1, "2026-11-02", 5, &[7]),
+            charge_at(2, "2026-11-09", 5, &[8]),
+            charge_at(3, "2026-11-16", 6, &[9]),
+        ];
+        let sub = sub_at(7, "Vanilla", "2026-11-02", 5);
+        assert!(joins_existing_box(&charges, &sub, "2026-11-09"));
+        assert!(!joins_existing_box(&charges, &sub, "2026-11-02"), "own box");
+        assert!(
+            !joins_existing_box(&charges, &sub, "2026-11-16"),
+            "other address"
+        );
+    }
+
+    fn charge_at(id: u64, at: &str, address: u64, subs: &[u64]) -> Charge {
+        Charge {
+            address_id: Some(address),
+            ..charge(id, "queued", at, subs)
+        }
+    }
+
+    #[test]
+    fn what_stays_on_the_old_delivery_is_named_and_counted() {
+        let charges = vec![charge_at(1, "2026-11-02", 5, &[7, 8, 9, 10])];
+        let subs = vec![
+            sub_at(7, "A", "2026-11-02", 5),
+            sub_at(8, "B", "2026-11-02", 5),
+            sub_at(9, "C", "2026-11-02", 5),
+        ];
+        assert_eq!(
+            left_behind(&charges, &subs, &[7, 8]),
+            ["Staying on the 2026-11-02 delivery: C plus 1 other item(s)."]
+        );
+        let all = left_behind(&charges, &subs, &[7, 8, 9, 10]);
+        assert!(all.is_empty(), "nothing stays when the whole box moves");
+    }
+
+    #[test]
+    fn a_one_time_item_is_not_mistaken_for_a_subscription() {
+        let mut charge = charge_at(1, "2026-11-02", 5, &[7, 8]);
+        // A one-time item whose id happens to equal the id of subscription 9.
+        charge.line_items.push(
+            serde_json::from_value(serde_json::json!({
+                "purchase_item_id": 9, "purchase_item_type": "onetime"
+            }))
+            .unwrap(),
+        );
+        let subs = vec![
+            sub_at(7, "A", "2026-11-02", 5),
+            sub_at(8, "B", "2026-11-02", 5),
+            sub_at(9, "C", "2026-11-02", 5),
+        ];
+        assert_eq!(
+            left_behind(&[charge], &subs, &[7]),
+            ["Staying on the 2026-11-02 delivery: B plus 1 other item(s)."]
+        );
+    }
+
+    #[test]
+    fn the_result_is_grouped_by_date_and_address() {
+        let subs = vec![
+            sub_at(1, "A", "2026-11-09", 5),
+            sub_at(2, "B", "2026-11-09", 5),
+            sub_at(3, "C", "2026-11-16", 5),
+            sub_at(4, "D", "2026-11-09", 6),
+            Subscription {
+                status: "cancelled".into(),
+                ..sub_at(5, "E", "2026-11-09", 5)
+            },
+        ];
+        let addr = |id: u64, city: &str| -> Address {
+            serde_json::from_value(serde_json::json!({"id": id, "city": city})).unwrap()
+        };
+        assert_eq!(
+            deliveries_by_date(&subs, &[addr(5, "Maillen"), addr(6, "Namur")]),
+            [
+                "2026-11-09 · Maillen: A, B",
+                "2026-11-09 · Namur: D",
+                "2026-11-16 · Maillen: C"
+            ]
+        );
+        assert_eq!(
+            deliveries_by_date(&subs, &[addr(5, "Maillen")])[0],
+            "2026-11-09: A, B",
+            "one address needs no label"
+        );
+    }
+
     fn subscription(status: &str) -> Subscription {
         serde_json::from_value(serde_json::json!({
             "id": 1, "status": status, "order_interval_frequency": 6,
@@ -958,7 +1320,8 @@ mod tests {
         .unwrap();
         let (rows, new_at) = ui::subscription_menu(&mut subs, &HashMap::new());
         assert_eq!(new_at, 1, "the entry sits directly below the list");
-        assert_eq!(rows.len(), 3);
-        assert!(rows[2].contains("Quit"));
+        assert_eq!(rows.len(), 4);
+        assert!(rows[2].contains("Reschedule"), "below New subscription");
+        assert!(rows[3].contains("Quit"));
     }
 }

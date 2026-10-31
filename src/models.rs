@@ -161,11 +161,7 @@ pub struct Charge {
 impl Charge {
     /// The subscriptions riding on this charge.
     pub fn subscription_ids(&self) -> impl Iterator<Item = u64> + '_ {
-        self.line_items.iter().filter_map(|li| {
-            (li.purchase_item_type.as_deref() == Some("subscription"))
-                .then_some(li.purchase_item_id)
-                .flatten()
-        })
+        self.line_items.iter().filter_map(LineItem::subscription_id)
     }
 
     pub fn is_queued(&self) -> bool {
@@ -179,6 +175,16 @@ pub struct LineItem {
     pub purchase_item_id: Option<u64>,
     #[serde(default)]
     pub purchase_item_type: Option<String>,
+}
+
+impl LineItem {
+    /// The subscription this line is, if it is one. Ids are only comparable between
+    /// subscription lines: a one-time item's `purchase_item_id` is an id of another kind.
+    pub fn subscription_id(&self) -> Option<u64> {
+        (self.purchase_item_type.as_deref() == Some("subscription"))
+            .then_some(self.purchase_item_id)
+            .flatten()
+    }
 }
 
 #[derive(Debug, Deserialize)]
