@@ -24,6 +24,15 @@ fn address_body(address_id: u64) -> serde_json::Value {
     serde_json::json!({ "address_id": address_id })
 }
 
+/// The swap call's body. No `quantity`: leaving it out keeps the current one. The plan
+/// is the target product's own, since the old one belongs to a product no longer sold.
+fn swap_body(variant_id: &str, plan_id: u64) -> serde_json::Value {
+    serde_json::json!({
+        "plan_id": plan_id,
+        "external_variant_id": { "ecommerce": variant_id },
+    })
+}
+
 /// Recharge reports a rejected write as `{"errors": …}`, where the value is a string,
 /// a list of strings, or a map of either. This flattens whatever arrives into one
 /// line: "http status: 422" is not an answer, and a refused subscription carries the
@@ -221,6 +230,23 @@ impl Client {
             .context("the subscription was not returned")
     }
 
+    /// Swaps the product of one subscription: the Shopify variant it delivers, and the
+    /// target's plan that goes with it.
+    pub fn swap_subscription(
+        &self,
+        id: u64,
+        variant_id: &str,
+        plan_id: u64,
+    ) -> Result<Subscription> {
+        let resp: crate::models::SubscriptionEnvelope = self.send(
+            "PUT",
+            &format!("{API_BASE}/subscriptions/{id}?commit=true"),
+            Some(swap_body(variant_id, plan_id)),
+        )?;
+        resp.subscription
+            .context("the subscription was not returned")
+    }
+
     /// Moves one subscription to another saved address. `PUT /addresses/{id}` is not
     /// it: that edits the address itself and moves every subscription on it.
     pub fn change_subscription_address(&self, id: u64, address_id: u64) -> Result<Subscription> {
@@ -354,6 +380,17 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swap_body_carries_the_variant_and_plan_but_no_quantity() {
+        assert_eq!(
+            swap_body("47997692674360", 16435698),
+            serde_json::json!({
+                "plan_id": 16435698,
+                "external_variant_id": { "ecommerce": "47997692674360" },
+            })
+        );
+    }
 
     #[test]
     fn change_address_body_names_the_address() {

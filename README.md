@@ -15,6 +15,8 @@ storefront API with the resulting one-hour access token.
   delivery date, and it joins a box that is already going out where it can.
 - Change how often a subscription is delivered.
 - Change the quantity.
+- Swap the product of an active subscription for another; the frequency picker starts
+  on its current one when the new product offers it.
 - Move a subscription to another of your saved addresses; the one it ships to now is
   marked in the list.
 - Skip a subscription's line on the next queued delivery; the others shipping
@@ -81,6 +83,7 @@ menus:  no requests; the plan catalogue is indexed in memory by product
 skip:   POST api.rechargeapps.com/charges/<id>/skip  {"purchase_item_ids":[<sub id>]}
 add:    GET  api.rechargeapps.com/addresses                       (first use only)
         POST api.rechargeapps.com/subscriptions?commit=true
+swap:   PUT  api.rechargeapps.com/subscriptions/<id>?commit=true  {"plan_id":<id>,"external_variant_id":{"ecommerce":"<id>"}}
 move:   POST api.rechargeapps.com/subscriptions/<id>/change_address  {"address_id":<id>}
 ```
 

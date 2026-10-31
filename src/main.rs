@@ -88,6 +88,7 @@ fn run() -> Result<()> {
                 change_address(&client, cached_addresses(&client, &mut addresses)?, &sub)?
             }
             Action::Skip => skip_delivery(&client, &charges, &subs, &sub)?,
+            Action::Swap => swap_product(&client, &catalogue, &products, &sub)?,
             Action::Cancel => cancel(&client, &sub)?,
             Action::Activate => activate(&client, &sub)?,
             Action::Portal => open_portal(&client)?,
@@ -134,7 +135,8 @@ fn cached_addresses<'a>(
     Ok(cache.as_deref().unwrap_or_default())
 }
 
-/// The steps of the new-subscription screen, in the order they are passed through.
+/// The steps of the new-subscription and swap screens, in the order they are passed
+/// through. A swap only passes through the product, market and plan steps.
 #[derive(Clone, Copy)]
 enum Step {
     Address,
@@ -216,7 +218,7 @@ fn add_subscription(
             Step::Plan => {
                 let target = &groups[group][market];
                 let plans = catalogue.subscription_plans_for(Some(&target.product.product_id()));
-                match ui::choose_new_plan(&target.product.title, &plans)? {
+                match ui::choose_new_plan(&target.product.title, &plans, 0)? {
                     Nav::Pick(p) => {
                         plan = p;
                         Some(Step::Quantity)
@@ -343,6 +345,113 @@ fn subscription_body(
         body["charge_interval_frequency"] = frequency.into();
     }
     body
+}
+
+/// The targets a subscription can be swapped to: all but the variant it already has.
+fn swap_targets<'a>(targets: Vec<Target<'a>>, current_variant: Option<&str>) -> Vec<Target<'a>> {
+    targets
+        .into_iter()
+        .filter(|t| Some(t.variant.id.to_string().as_str()) != current_variant)
+        .collect()
+}
+
+/// The plan to start on in a swap: the one with the subscription's current interval,
+/// or the first when the target does not offer it.
+fn default_plan(plans: &[&Plan], frequency: i64, unit: &str) -> usize {
+    plans
+        .iter()
+        .position(|p| p.interval() == Some((frequency, unit)))
+        .unwrap_or(0)
+}
+
+/// Swaps the product a subscription delivers. The plan comes from the target product,
+/// never from the subscription: the old plan belongs to the old product.
+fn swap_product(
+    client: &Client,
+    catalogue: &Catalogue,
+    products: &[Product],
+    sub: &Subscription,
+) -> Result<()> {
+    let targets = swap_targets(targets(products, catalogue), sub.variant_id());
+    let groups = title_groups(&targets);
+    if groups.is_empty() {
+        ui::info("No other product on this store can be subscribed to.");
+        return Ok(());
+    }
+
+    let mut group = 0;
+    let mut market = 0;
+    let mut history: Vec<Step> = Vec::new();
+    let mut step = Step::Product;
+    let plan = loop {
+        let next = match step {
+            Step::Product => match ui::choose_group(&groups)? {
+                Nav::Pick(g) => {
+                    group = g;
+                    if groups[g].len() == 1 {
+                        market = 0;
+                        Some(Step::Plan)
+                    } else {
+                        Some(Step::Market)
+                    }
+                }
+                Nav::Back => None,
+            },
+            Step::Market => match ui::choose_market(groups[group])? {
+                Nav::Pick(m) => {
+                    market = m;
+                    Some(Step::Plan)
+                }
+                Nav::Back => None,
+            },
+            Step::Plan => {
+                let target = &groups[group][market];
+                let plans = catalogue.subscription_plans_for(Some(&target.product.product_id()));
+                let default = default_plan(
+                    &plans,
+                    sub.order_interval_frequency,
+                    &sub.order_interval_unit,
+                );
+                match ui::choose_new_plan(&target.product.title, &plans, default)? {
+                    Nav::Pick(p) => break p,
+                    Nav::Back => None,
+                }
+            }
+            _ => unreachable!("a swap has no other step"),
+        };
+        match next {
+            Some(next) => {
+                history.push(step);
+                step = next;
+            }
+            None => match history.pop() {
+                Some(previous) => step = previous,
+                None => return Ok(()),
+            },
+        }
+    };
+
+    let target = &groups[group][market];
+    let plan = catalogue.subscription_plans_for(Some(&target.product.product_id()))[plan];
+    let before = format!("{} · {}", sub.label(), sub.interval());
+    let after = format!(
+        "{} ({}) · {}",
+        target.product.title,
+        target.variant.sku().unwrap_or("-"),
+        plan.short_interval()
+    );
+    if !ui::confirm_change(&before, &after)? {
+        ui::info("Nothing changed.");
+        return Ok(());
+    }
+    client.swap_subscription(sub.id, &target.variant.id.to_string(), plan.id)?;
+    ui::info(&format!(
+        "Now delivering {} ({}), {}.",
+        target.product.title,
+        target.variant.sku().unwrap_or("-"),
+        plan.short_interval()
+    ));
+    Ok(())
 }
 
 fn change_frequency(client: &Client, catalogue: &Catalogue, sub: &Subscription) -> Result<()> {
@@ -776,6 +885,59 @@ mod tests {
             None,
             "a cancelled subscription does not pin the title to its market"
         );
+    }
+
+    fn subscription(status: &str) -> Subscription {
+        serde_json::from_value(serde_json::json!({
+            "id": 1, "status": status, "order_interval_frequency": 6,
+            "order_interval_unit": "week"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn swap_is_offered_only_on_an_active_subscription() {
+        let actions = |status| -> Vec<Action> {
+            ui::action_menu(&subscription(status))
+                .into_iter()
+                .map(|(_, a)| a)
+                .collect()
+        };
+        assert!(actions("active").contains(&Action::Swap));
+        assert!(!actions("cancelled").contains(&Action::Swap));
+    }
+
+    #[test]
+    fn the_current_variant_is_not_a_swap_target() {
+        let product = product();
+        let targets = vec![Target {
+            product: &product,
+            variant: product.variant().unwrap(),
+        }];
+        assert_eq!(
+            swap_targets(targets.clone(), Some("47997693198648")).len(),
+            0
+        );
+        assert_eq!(swap_targets(targets.clone(), Some("1")).len(), 1);
+        assert_eq!(swap_targets(targets, None).len(), 1);
+    }
+
+    #[test]
+    fn a_swap_starts_on_the_current_interval_or_the_first_plan() {
+        let with = |weeks: i64| -> Plan {
+            let mut p = plan();
+            p.subscription_preferences.order_interval_frequency = Some(weeks);
+            p
+        };
+        let (two, four, six) = (with(2), with(4), with(6));
+        let plans = [&two, &four, &six];
+        assert_eq!(default_plan(&plans, 4, "week"), 1);
+        assert_eq!(
+            default_plan(&plans, 8, "week"),
+            0,
+            "no match falls back to the first"
+        );
+        assert_eq!(default_plan(&plans, 4, "month"), 0, "the unit counts too");
     }
 
     #[test]

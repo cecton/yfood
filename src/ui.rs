@@ -90,48 +90,57 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Action {
     Frequency,
     Quantity,
     Address,
     Skip,
+    Swap,
     Cancel,
     Activate,
     Portal,
     Back,
 }
 
-pub fn choose_action(sub: &Subscription) -> Result<Action> {
-    let mut labels = vec![
-        "Change how often it is delivered".to_string(),
-        format!("Change quantity (now {})", sub.quantity),
-        "Change the delivery address".to_string(),
-        "Skip the next delivery".to_string(),
+/// The rows of the action menu, each with the action it runs. Swapping and cancelling
+/// only make sense on an active subscription.
+pub fn action_menu(sub: &Subscription) -> Vec<(String, Action)> {
+    let mut rows = vec![
+        (
+            "Change how often it is delivered".to_string(),
+            Action::Frequency,
+        ),
+        (
+            format!("Change quantity (now {})", sub.quantity),
+            Action::Quantity,
+        ),
+        ("Change the delivery address".to_string(), Action::Address),
+        ("Skip the next delivery".to_string(), Action::Skip),
     ];
     if sub.is_active() {
-        labels.push("Cancel this subscription".to_string());
+        rows.push(("Swap the product".to_string(), Action::Swap));
+        rows.push(("Cancel this subscription".to_string(), Action::Cancel));
     } else {
-        labels.push("Reactivate this subscription".to_string());
+        rows.push(("Reactivate this subscription".to_string(), Action::Activate));
     }
-    labels.push("Open the full portal in a browser".to_string());
-    labels.push("Back".to_string());
+    rows.push((
+        "Open the full portal in a browser".to_string(),
+        Action::Portal,
+    ));
+    rows.push(("Back".to_string(), Action::Back));
+    rows
+}
 
-    Ok(
-        match pick(
-            &format!("What do you want to do with {}?", sub.label()),
-            &labels,
-            0,
-        )? {
-            0 => Action::Frequency,
-            1 => Action::Quantity,
-            2 => Action::Address,
-            3 => Action::Skip,
-            4 if sub.is_active() => Action::Cancel,
-            4 => Action::Activate,
-            5 => Action::Portal,
-            _ => Action::Back,
-        },
-    )
+pub fn choose_action(sub: &Subscription) -> Result<Action> {
+    let menu = action_menu(sub);
+    let labels: Vec<String> = menu.iter().map(|(label, _)| label.clone()).collect();
+    let index = pick(
+        &format!("What do you want to do with {}?", sub.label()),
+        &labels,
+        0,
+    )?;
+    Ok(menu.get(index).map_or(Action::Back, |(_, action)| *action))
 }
 
 /// Orders the subscription menu: active first, then by next delivery date, then
@@ -291,13 +300,13 @@ pub fn choose_market(group: &[Target]) -> Result<Nav<usize>> {
     ))
 }
 
-/// The delivery frequency of a product that has no subscription yet, defaulting to
-/// its shortest interval.
-pub fn choose_new_plan(title: &str, plans: &[&Plan]) -> Result<Nav<usize>> {
+/// The delivery frequency of the product a subscription is started on or swapped to.
+/// `default` is the row the cursor starts on.
+pub fn choose_new_plan(title: &str, plans: &[&Plan], default: usize) -> Result<Nav<usize>> {
     let mut rows: Vec<String> = plans.iter().map(|p| p.short_interval()).collect();
     rows.push(BACK.to_string());
     Ok(nav(
-        pick(&format!("Delivery frequency for {title}"), &rows, 0)?,
+        pick(&format!("Delivery frequency for {title}"), &rows, default)?,
         plans.len(),
     ))
 }
