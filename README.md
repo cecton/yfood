@@ -11,6 +11,8 @@ storefront API with the resulting one-hour access token.
 
 - Sign in with yfood's passwordless flow (4-digit code by email and SMS).
 - List all your subscriptions: product, quantity, interval, next delivery, status.
+- Start a new subscription: pick the product, its frequency and the first
+  delivery date, and it joins a box that is already going out where it can.
 - Change how often a subscription is delivered.
 - Change the quantity.
 - Skip a subscription's line on the next queued delivery; the others shipping
@@ -45,9 +47,11 @@ cargo install --path .
 yfood
 ```
 
-Pick a subscription, then pick what to do with it. Every change is confirmed
-with the concrete before and after before anything is sent: there is no dry run
-in the Recharge API, so the confirmation is the only guard.
+Pick a subscription, then pick what to do with it, or pick "New subscription…"
+below the list to start one — which is also how the menu works on an account that
+has none. Every change is confirmed with the concrete before and after before
+anything is sent: there is no dry run in the Recharge API, so the confirmation is
+the only guard.
 
 ### Signing in without an email code
 
@@ -72,20 +76,42 @@ load:   GET  api.rechargeapps.com/subscriptions?limit=250&include=address
         GET  api.rechargeapps.com/plans?limit=250                (×3 pages)
 menus:  no requests; the plan catalogue is indexed in memory by product
 skip:   POST api.rechargeapps.com/charges/<id>/skip  {"purchase_item_ids":[<sub id>]}
+add:    GET  api.rechargeapps.com/addresses                       (first use only)
+        GET  api.rechargeapps.com/product_search?limit=250        (first use only)
+        POST api.rechargeapps.com/subscriptions?commit=true
 ```
 
 The whole plan catalogue is fetched once and kept in memory, so frequency menus
-are instant and a future "add a subscription" screen needs no extra round trip.
-Skipping is the one operation that does not act on a subscription. Recharge groups
-the subscriptions shipping in the same box into a charge, and `POST
+are instant. Skipping is the one operation that does not act on a subscription.
+Recharge groups the subscriptions shipping in the same box into a charge, and `POST
 /subscriptions/<id>/charges/skip` answers `422` once such a charge exists. The tool
 therefore skips the subscription's line on the queued charge, which moves it to the
 following delivery and leaves the rest of the box untouched.
 
-Every request sends `X-Recharge-Version: 2021-11`, which pins the response shape
-(decimal strings for prices, integer frequencies, `YYYY-MM-DD` dates, lowercase
-statuses). Pagination uses Recharge's cursor form, which forbids any parameter
-other than `limit` alongside `cursor`.
+Creating a subscription needs two more payloads, both fetched the first time the
+menu entry is used rather than at startup. `/addresses` supplies the `address_id`
+the create call insists on. `/product_search` supplies the Shopify variant ids, and
+is the one endpoint that does not answer on the pinned API version: it needs
+`X-Recharge-Version: 2021-01`, paginates with `page` and `has_more` instead of a
+cursor, and returns nearly a megabyte. A product is offered when the store publishes
+it, Recharge carries it, it is not tagged `hide-in-recharge`, and the plan catalogue
+has a subscription plan for it — 90 products for the store this was built against.
+Its `available_country_codes` and a variant's `available` are storefront signals,
+not shipping rules — the account this was written against receives products listed
+as `["DE"]` only — so neither is used as a filter. Titles repeat across kinds and
+markets, so the menu shows the SKU too.
+
+The create body carries the plan id *and* the plan's interval. Recharge does not
+validate `plan_id`, and an id it does not recognise is dropped without an error,
+which leaves a subscription with no delivery interval at all; sending the interval
+explicitly means a stale plan id only costs the discount, not the cadence. The
+first delivery defaults to the date of the next queued charge, so the new line joins
+a box that is shipping anyway.
+
+Every other request sends `X-Recharge-Version: 2021-11`, which pins the response
+shape (decimal strings for prices, integer frequencies, `YYYY-MM-DD` dates,
+lowercase statuses). Pagination uses Recharge's cursor form, which forbids any
+parameter other than `limit` alongside `cursor`.
 
 ## Development
 
@@ -94,7 +120,8 @@ nix develop          # toolchain only
 cargo test           # no network, no terminal required
 ```
 
-The tests cover the response shapes, the catalogue index, token decoding and the
+The tests cover the response shapes, the catalogue index and the products it
+offers, the create payload, Recharge's error bodies, token decoding and the
 login-page scrape, all against fixtures.
 
 ## Licence

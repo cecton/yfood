@@ -2,8 +2,8 @@ use anyhow::{Context, Result};
 use console::Term;
 use dialoguer::{Confirm, Input, Select, theme::ColorfulTheme};
 
-use crate::catalogue::Catalogue;
-use crate::models::{Plan, Subscription};
+use crate::catalogue::{Catalogue, Target};
+use crate::models::{Address, Plan, Subscription};
 
 fn theme() -> ColorfulTheme {
     ColorfulTheme::default()
@@ -131,18 +131,127 @@ fn sort_for_menu(subs: &mut [Subscription]) {
     });
 }
 
-/// The menu shows the list in [`sort_for_menu`] order and returns the index
-/// into that same (now sorted) slice, so the caller can index it directly.
-pub fn choose_subscription(subs: &mut [Subscription]) -> Result<Option<usize>> {
+/// What the top-level menu resolves to. The list of subscriptions is no longer the
+/// only way out of the program, so the caller has to be told which of the three.
+pub enum Choice {
+    /// An index into the slice `choose_subscription` sorted.
+    Subscription(usize),
+    NewSubscription,
+    Quit,
+}
+
+/// The rows of the subscription menu and the index of the "New subscription" entry,
+/// which is the list length. Split out from [`choose_subscription`] so the shape can
+/// be tested without a terminal.
+pub fn subscription_menu(subs: &mut [Subscription]) -> (Vec<String>, usize) {
     sort_for_menu(subs);
-    let mut items: Vec<String> = subs.iter().map(subscription_line).collect();
-    items.push("Quit".to_string());
-    let chosen = pick("Subscriptions", &items, 0)?;
-    Ok(if chosen == subs.len() {
-        None
+    let count = subs.len();
+    let mut rows: Vec<String> = subs.iter().map(subscription_line).collect();
+    rows.push("New subscription…".to_string());
+    rows.push("Quit".to_string());
+    (rows, count)
+}
+
+/// The menu shows the list in [`sort_for_menu`] order and returns an index into
+/// that same (now sorted) slice, so the caller can index it directly. "New
+/// subscription" and "Quit" are appended after the list, so an account with no
+/// subscriptions still has something to pick.
+pub fn choose_subscription(subs: &mut [Subscription]) -> Result<Choice> {
+    let (rows, count) = subscription_menu(subs);
+    let prompt = if count == 0 {
+        "No subscriptions yet"
     } else {
-        Some(chosen)
+        "Subscriptions"
+    };
+    Ok(match pick(prompt, &rows, 0)? {
+        i if i == count => Choice::NewSubscription,
+        i if i > count => Choice::Quit,
+        i => Choice::Subscription(i),
     })
+}
+
+/// Returns the address to deliver to, or `None` when the account has none. A single
+/// address is not worth a menu.
+pub fn choose_address(addresses: &[Address]) -> Result<Option<usize>> {
+    match addresses.len() {
+        0 => Ok(None),
+        1 => Ok(Some(0)),
+        _ => {
+            let labels: Vec<String> = addresses.iter().map(Address::label).collect();
+            Ok(Some(pick("Deliver to", &labels, 0)?))
+        }
+    }
+}
+
+/// `"Fruity Strawberry    Drink   60002_DE   20.35 EUR"` — the title alone is not
+/// enough: 90 products share 30 titles, and the same drink is sold per market.
+pub fn target_line(target: &Target) -> String {
+    let price = match (
+        target.variant.prices.discounted(),
+        target.variant.prices.currency(),
+    ) {
+        (Some(price), Some(currency)) => format!("{price} {currency}"),
+        (Some(price), None) => price.to_string(),
+        _ => "-".to_string(),
+    };
+    format!(
+        "{:<24} {:<7} {:<12} {:>10}",
+        truncate(&target.product.title, 24),
+        truncate(&target.product.kind, 7),
+        target.variant.sku().unwrap_or("-"),
+        price
+    )
+}
+
+/// Returns the picked target, or `None` when there is nothing to offer.
+pub fn choose_target(targets: &[Target]) -> Result<Option<usize>> {
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    let items: Vec<String> = targets.iter().map(target_line).collect();
+    Ok(Some(pick("Which product?", &items, 0)?))
+}
+
+/// The delivery frequency of a product that has no subscription yet, defaulting to
+/// its shortest interval.
+pub fn choose_target_plan<'a>(
+    catalogue: &'a Catalogue,
+    target: &Target,
+) -> Result<Option<&'a Plan>> {
+    let plans = catalogue.subscription_plans_for(Some(&target.product.product_id()));
+    if plans.is_empty() {
+        return Ok(None);
+    }
+    let items: Vec<String> = plans.iter().map(|p| p.short_interval()).collect();
+    let chosen = pick(
+        &format!("Delivery frequency for {}", target.product.title),
+        &items,
+        0,
+    )?;
+    Ok(Some(plans[chosen]))
+}
+
+/// A quantity for a subscription that does not exist yet: there is no current value
+/// to leave alone, so the default of 1 is a real answer rather than "unchanged".
+pub fn ask_new_quantity() -> Result<u32> {
+    let quantity: u32 = ask("How many per delivery", Some(1u32))?;
+    Ok(quantity.max(1))
+}
+
+/// The date of the first delivery. The caller passes the next delivery already queued
+/// at the chosen address, so the default joins a box that ships. Returns `None` when
+/// the user leaves it blank.
+pub fn ask_first_delivery(default: Option<&str>) -> Result<Option<String>> {
+    let theme = theme();
+    let mut input = Input::<String>::with_theme(&theme).with_prompt("First delivery (YYYY-MM-DD)");
+    if let Some(date) = default {
+        input = input.default(date.to_string());
+    }
+    let date: String = input
+        .interact_text_on(&term())
+        .context("this needs an interactive terminal")?;
+    let date = date.trim().to_string();
+    Ok(if date.is_empty() { None } else { Some(date) })
 }
 
 /// Returns the picked plan, or `None` when the user backs out.
@@ -277,5 +386,60 @@ mod tests {
         assert!(long.ends_with('…'));
         // Multi-byte input must not panic.
         assert_eq!(truncate("héllo wörld", 5).chars().count(), 5);
+    }
+
+    fn product(title: &str, kind: &str, variant: serde_json::Value) -> crate::models::Product {
+        serde_json::from_value(serde_json::json!({
+            "external_product_id": 1,
+            "title": title,
+            "type": kind,
+            "variants": [variant],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_target_line_shows_what_tells_duplicates_apart() {
+        let product = product(
+            "Classic Choco",
+            "Drink",
+            serde_json::json!({
+                "id": 2,
+                "sku": "002_NL",
+                "prices": { "prices": [{ "presentment_prices": [
+                    { "currency": "PLN", "default_currency": false, "discounted_price": "89.48" },
+                    { "currency": "EUR", "default_currency": true, "discounted_price": "20.35" }
+                ]}]}
+            }),
+        );
+        let line = Target {
+            product: &product,
+            variant: product.variant().unwrap(),
+        };
+        let rendered = target_line(&line);
+        assert!(rendered.contains("Classic Choco"), "{rendered}");
+        assert!(rendered.contains("Drink"), "{rendered}");
+        assert!(rendered.contains("002_NL"), "the SKU is the disambiguator");
+        assert!(rendered.contains("20.35 EUR"), "{rendered}");
+        assert!(
+            !rendered.contains("89.48"),
+            "only the store's own currency, not every presentment price: {rendered}"
+        );
+    }
+
+    #[test]
+    fn a_target_without_a_sku_or_price_still_renders() {
+        let product = product("Bottle deposit", "Deposit", serde_json::json!({"id": 2}));
+        let line = Target {
+            product: &product,
+            variant: product.variant().unwrap(),
+        };
+        let rendered = target_line(&line);
+        assert!(rendered.contains("Bottle deposit"), "{rendered}");
+        assert!(rendered.contains("Deposit"), "{rendered}");
+        assert!(
+            rendered.contains(" - "),
+            "missing values render as -: {rendered}"
+        );
     }
 }

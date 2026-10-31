@@ -1,17 +1,48 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 
 use crate::models::{
-    API_VERSION, Charge, ChargeEnvelope, ChargePage, Plan, PlanPage, PortalAccess, Subscription,
-    SubscriptionPage,
+    API_VERSION, Address, AddressPage, Charge, ChargeEnvelope, ChargePage, Plan, PlanPage,
+    PortalAccess, Product, ProductSearchPage, Subscription, SubscriptionEnvelope, SubscriptionPage,
 };
 
 pub const API_BASE: &str = "https://api.rechargeapps.com";
 pub const ADMIN_BASE: &str = "https://admin.rechargeapps.com";
 pub const SHOP: &str = "yfood-labs.myshopify.com";
 
+/// The one endpoint that does not answer on [`API_VERSION`].
+pub const PRODUCT_SEARCH_VERSION: &str = "2021-01";
+
 /// Recharge hands out page sizes up to 250. We always ask for the maximum.
 const PAGE_SIZE: &str = "250";
+
+/// `/product_search` answers `page` by `page`; this is the point at which a stuck
+/// `has_more` would loop forever rather than a real catalogue end.
+const MAX_PRODUCT_PAGES: u32 = 20;
+
+/// Recharge reports a rejected write as `{"errors": …}`, where the value is a string,
+/// a list of strings, or a map of either. This flattens whatever arrives into one
+/// line: "http status: 422" is not an answer, and a refused subscription carries the
+/// only explanation the user will get.
+fn explain(body: &str) -> String {
+    fn flatten(value: &serde_json::Value, out: &mut Vec<String>) {
+        match value {
+            serde_json::Value::String(s) => out.push(s.clone()),
+            serde_json::Value::Array(items) => items.iter().for_each(|i| flatten(i, out)),
+            serde_json::Value::Object(map) => map.values().for_each(|i| flatten(i, out)),
+            other => out.push(other.to_string()),
+        }
+    }
+    let Ok(body) = serde_json::from_str::<serde_json::Value>(body) else {
+        return body.trim().to_string();
+    };
+    let mut out = Vec::new();
+    flatten(body.get("errors").unwrap_or(&body), &mut out);
+    if out.is_empty() {
+        return body.to_string();
+    }
+    out.join("; ")
+}
 
 /// The two ways a session ends. Returned by every call so the UI cannot forget to
 /// handle it: re-login needs an emailed code, which means a new session, not a retry.
@@ -61,10 +92,20 @@ impl Client {
     }
 
     fn get<T: DeserializeOwned>(&self, url: &str, query: &[(&str, &str)]) -> Result<T> {
+        self.get_versioned(url, query, API_VERSION)
+    }
+
+    /// Same, for the one endpoint that only answers on an older API version.
+    fn get_versioned<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        query: &[(&str, &str)],
+        version: &str,
+    ) -> Result<T> {
         let mut req = self
             .agent
             .get(url)
-            .header("X-Recharge-Version", API_VERSION)
+            .header("X-Recharge-Version", version)
             .header("X-Recharge-Access-Token", &self.token)
             .header("Accept", "application/json");
         for (k, v) in query {
@@ -225,6 +266,73 @@ impl Client {
         let access: PortalAccess = self.get(&format!("{API_BASE}/portal_access"), &[])?;
         Ok(access.portal_url)
     }
+
+    /// The customer's shipping addresses. A new subscription must name one.
+    pub fn addresses(&self) -> Result<Vec<Address>> {
+        let page: AddressPage = self.get(&format!("{API_BASE}/addresses"), &[])?;
+        Ok(page.addresses)
+    }
+
+    /// Every product in the store, with the Shopify variant ids a new subscription
+    /// needs.
+    ///
+    /// Only answers on `2021-01`: `2021-11` is a 404 and `2022-06` a
+    /// `400 Invalid api_version`. Its pagination is `page` with a `has_more` flag,
+    /// not the cursor form [`Client::paginate`] speaks, and `limit` is capped at 250.
+    pub fn products(&self) -> Result<Vec<Product>> {
+        let mut products = Vec::new();
+        for page in 1..=MAX_PRODUCT_PAGES {
+            let page_number = page.to_string();
+            let page: ProductSearchPage = self.get_versioned(
+                &format!("{API_BASE}/product_search"),
+                &[("limit", PAGE_SIZE), ("page", &page_number)],
+                PRODUCT_SEARCH_VERSION,
+            )?;
+            let last = page.products.is_empty();
+            products.extend(page.products);
+            if !page.has_more || last {
+                break;
+            }
+        }
+        Ok(products)
+    }
+
+    /// Creates a subscription.
+    ///
+    /// The one write whose refusal has to be read: Recharge answers `422` with the
+    /// reason ("Cannot be in the past", "Variant … does not exist in available
+    /// product catalog"), which [`to_session_end`] would reduce to a status code.
+    /// `commit=true` regenerates the queued charges before answering, which is what
+    /// makes a create on an existing delivery date join that delivery.
+    pub fn create_subscription(&self, body: &serde_json::Value) -> Result<Subscription> {
+        let resp = self
+            .agent
+            .post(&format!("{API_BASE}/subscriptions?commit=true"))
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .header("X-Recharge-Version", API_VERSION)
+            .header("X-Recharge-Access-Token", &self.token)
+            .header("Accept", "application/json")
+            .send_json(body.clone())
+            .map_err(to_session_end)?;
+        let status = resp.status();
+        let mut resp = resp;
+        let text = resp
+            .body_mut()
+            .read_to_string()
+            .context("unexpected response body")?;
+        if !status.is_success() {
+            if status.as_u16() == 401 {
+                return Err(SessionEnd::Expired.into());
+            }
+            bail!("Recharge refused the subscription: {}", explain(&text));
+        }
+        let resp: SubscriptionEnvelope =
+            serde_json::from_str(&text).context("unexpected response body")?;
+        resp.subscription
+            .context("the subscription was not returned")
+    }
 }
 
 #[cfg(test)]
@@ -249,5 +357,32 @@ mod tests {
                 other => panic!("expected Rejected for {code}, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn a_refused_subscription_keeps_the_reason() {
+        // The shapes Recharge answers a rejected create with. A bare status code
+        // would throw every one of them away.
+        assert_eq!(
+            explain(r#"{"errors":{"next_charge_scheduled_at":"Cannot be in the past"}}"#),
+            "Cannot be in the past"
+        );
+        assert_eq!(
+            explain(
+                r#"{"errors":{"_schema":["address_id, external_variant_id, quantity are required fields."]}}"#
+            ),
+            "address_id, external_variant_id, quantity are required fields."
+        );
+        assert_eq!(
+            explain(r#"{"errors":{"quantity":["Must be at least 1."]}}"#),
+            "Must be at least 1."
+        );
+        assert_eq!(explain(r#"{"errors":"Not Found"}"#), "Not Found");
+        // No errors envelope at all, and not even JSON.
+        assert_eq!(
+            explain(r#"{"error":"bad authentication"}"#),
+            "bad authentication"
+        );
+        assert_eq!(explain("  <html>gateway</html> "), "<html>gateway</html>");
     }
 }

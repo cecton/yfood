@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::models::Plan;
+use crate::models::{Plan, Product, Variant};
 
 /// Every plan the store offers, indexed by product.
 ///
@@ -60,6 +60,52 @@ impl Catalogue {
     }
 }
 
+/// A product a new subscription can be created for, with the variant id the create
+/// call takes.
+#[derive(Debug, Clone)]
+pub struct Target<'a> {
+    pub product: &'a Product,
+    pub variant: &'a Variant,
+}
+
+/// The products a new subscription can be started on.
+///
+/// Both payloads are needed and neither is enough alone. `/product_search` knows the
+/// variant ids and which products the store offers; `/plans` is the only authority on
+/// which plans exist. Six products carry subscription plans but are absent from
+/// `/product_search`, so there is no variant id to send; and a plan id that
+/// `/plans` does not know is silently ignored by the create call, which leaves a
+/// subscription with no interval at all. Taking only products that have both keeps
+/// the menu to what can actually be created — 90 products in the catalogue this was
+/// written against.
+pub fn targets<'a>(products: &'a [Product], catalogue: &'a Catalogue) -> Vec<Target<'a>> {
+    let mut targets: Vec<Target> = Vec::new();
+    for product in products.iter().filter(|p| p.is_offered()) {
+        let Some(variant) = product.variant() else {
+            continue;
+        };
+        let product_id = product.product_id();
+        if catalogue
+            .subscription_plans_for(Some(&product_id))
+            .is_empty()
+        {
+            continue;
+        }
+        targets.push(Target { product, variant });
+    }
+    // Products share titles across kinds and markets — "Classic Choco" is both a
+    // drink and a powder — so the sort has to fall through to the SKU, which is what
+    // the menu shows to tell them apart.
+    targets.sort_by_key(|t| {
+        (
+            t.product.kind.clone(),
+            t.product.title.to_lowercase(),
+            t.variant.sku().unwrap_or_default().to_lowercase(),
+        )
+    });
+    targets
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,5 +152,108 @@ mod tests {
             .map(|p| p.id)
             .collect();
         assert_eq!(menu, vec![2]);
+    }
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+
+    fn product(value: serde_json::Value) -> Product {
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn plan(id: u64, product: &str, freq: i64) -> Plan {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "type": "subscription",
+            "title": format!("Delivery every {freq} weeks with 15% discount"),
+            "external_product_id": { "ecommerce": product },
+            "subscription_preferences": {
+                "order_interval_frequency": freq,
+                "interval_unit": "week",
+            }
+        }))
+        .unwrap()
+    }
+
+    fn product_with(id: u64, title: &str) -> serde_json::Value {
+        serde_json::json!({
+            "external_product_id": id,
+            "title": title,
+            "type": "Drink",
+            "is_published": true,
+            "is_deleted": false,
+            "in_recharge": true,
+            "tags": ["show-in-collection"],
+            "variants": [{ "id": id * 10, "sku": format!("sku-{id}"), "is_deleted": false }],
+        })
+    }
+
+    #[test]
+    fn a_target_needs_an_offered_product_a_variant_and_a_plan() {
+        let catalogue = Catalogue::new(vec![plan(1, "111", 4)]);
+        let products = vec![
+            product(product_with(111, "Vanilla")),
+            product(product_with(222, "Has no plans")),
+        ];
+        let targets = targets(&products, &catalogue);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].product.title, "Vanilla");
+        assert_eq!(targets[0].variant.id, 1110);
+    }
+
+    #[test]
+    fn a_product_without_a_variant_is_not_a_target() {
+        // Six products in `/plans` are absent from `/product_search`; without a
+        // variant there is no `external_variant_id` to send.
+        let catalogue = Catalogue::new(vec![plan(1, "111", 4)]);
+        let mut ghost = product_with(111, "Ghost");
+        ghost["variants"] = serde_json::json!([]);
+        assert!(targets(&[product(ghost)], &catalogue).is_empty());
+    }
+
+    #[test]
+    fn hidden_unpublished_and_deleted_products_are_not_targets() {
+        let catalogue = Catalogue::new(vec![
+            plan(1, "111", 4),
+            plan(2, "222", 4),
+            plan(3, "333", 4),
+            plan(4, "444", 4),
+        ]);
+        let mut hidden = product_with(111, "Shaker");
+        hidden["tags"] = serde_json::json!(["hide-in-recharge"]);
+        let mut unpublished = product_with(222, "Staged");
+        unpublished["is_published"] = serde_json::json!(false);
+        let mut deleted = product_with(333, "Gone");
+        deleted["is_deleted"] = serde_json::json!(true);
+        let mut not_in_recharge = product_with(444, "Outside");
+        not_in_recharge["in_recharge"] = serde_json::json!(false);
+        let products = [hidden, unpublished, deleted, not_in_recharge].map(product);
+        assert!(targets(&products, &catalogue).is_empty());
+    }
+
+    #[test]
+    fn targets_sort_by_kind_then_title_then_sku() {
+        let catalogue = Catalogue::new(vec![
+            plan(1, "111", 4),
+            plan(2, "222", 4),
+            plan(3, "333", 4),
+        ]);
+        let mut powder = product_with(222, "Classic Choco");
+        powder["type"] = serde_json::json!("Powder");
+        powder["variants"][0]["sku"] = serde_json::json!("40002b");
+        let mut drink = product_with(111, "Classic Choco");
+        drink["variants"][0]["sku"] = serde_json::json!("002_NL");
+        let products = [powder, product_with(333, "Vanilla"), drink].map(product);
+        let menu: Vec<String> = targets(&products, &catalogue)
+            .iter()
+            .map(|t| format!("{}/{}", t.product.kind, t.variant.sku().unwrap_or("-")))
+            .collect();
+        assert_eq!(
+            menu,
+            ["Drink/002_NL", "Drink/sku-333", "Powder/40002b"],
+            "drinks before powders, same title ordered by SKU"
+        );
     }
 }

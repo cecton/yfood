@@ -141,6 +141,10 @@ pub struct Charge {
     pub status: Option<String>,
     #[serde(default)]
     pub scheduled_at: Option<String>,
+    /// A charge ships to exactly one address, which is why two subscriptions on
+    /// different addresses never share a delivery.
+    #[serde(default)]
+    pub address_id: Option<u64>,
     #[serde(default)]
     pub line_items: Vec<LineItem>,
 }
@@ -193,4 +197,267 @@ pub struct SubscriptionEnvelope {
 pub struct PortalAccess {
     #[serde(default)]
     pub portal_url: Option<String>,
+}
+
+/// A shipping address. A new subscription must name one: it decides where the box
+/// goes and which payment method the charge runs on.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Address {
+    pub id: u64,
+    #[serde(default)]
+    pub country_code: Option<String>,
+    #[serde(default)]
+    pub address1: Option<String>,
+    #[serde(default)]
+    pub zip: Option<String>,
+    #[serde(default)]
+    pub city: Option<String>,
+}
+
+impl Address {
+    /// `"rue de Mont 17, 5330 Maillen (BE)"` — enough to tell two addresses apart.
+    pub fn label(&self) -> String {
+        let place = match (self.zip.as_deref(), self.city.as_deref()) {
+            (Some(zip), Some(city)) => Some(format!("{zip} {city}")),
+            (Some(zip), None) => Some(zip.to_string()),
+            (None, Some(city)) => Some(city.to_string()),
+            (None, None) => None,
+        };
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(street) = self.address1.as_deref().filter(|s| !s.is_empty()) {
+            parts.push(street.to_string());
+        }
+        if let Some(place) = place {
+            parts.push(place);
+        }
+        if let Some(country) = self.country_code.as_deref().filter(|c| !c.is_empty()) {
+            parts.push(format!("({country})"));
+        }
+        if parts.is_empty() {
+            format!("address {}", self.id)
+        } else {
+            parts.join(", ")
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AddressPage {
+    #[serde(default)]
+    pub addresses: Vec<Address>,
+}
+
+/// A product from `/product_search`, cut down to what a picker needs: the payload is
+/// nearly a megabyte of descriptions, images, metafields, tax codes and prices in a
+/// dozen currencies.
+///
+/// Two fields are deliberately absent. `available_country_codes` and a variant's
+/// `available` look like shipping rules and are not: the account this tool was
+/// written against takes deliveries of products whose country list is `["DE"]` only,
+/// and a product on sale in the NL store reports `available: false`. Filtering on
+/// either hides products the customer already receives.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Product {
+    pub external_product_id: u64,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default, rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub is_published: bool,
+    #[serde(default)]
+    pub is_deleted: bool,
+    #[serde(default)]
+    pub in_recharge: bool,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub variants: Vec<Variant>,
+}
+
+impl Product {
+    /// Whether the store offers the product at all. `/product_search` also returns
+    /// the free shaker, whose `hide-in-recharge` tag is the storefront's way of
+    /// saying "not something you subscribe to".
+    pub fn is_offered(&self) -> bool {
+        self.is_published
+            && !self.is_deleted
+            && self.in_recharge
+            && !self.tags.iter().any(|t| t == "hide-in-recharge")
+    }
+
+    pub fn product_id(&self) -> String {
+        self.external_product_id.to_string()
+    }
+
+    /// Every yfood subscription product has one variant; the bottle deposit is the
+    /// one product in the catalogue with two.
+    pub fn variant(&self) -> Option<&Variant> {
+        self.variants.iter().find(|v| !v.is_deleted)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Variant {
+    /// The Shopify variant id, which is what `external_variant_id.ecommerce` takes.
+    pub id: u64,
+    #[serde(default)]
+    pub sku: Option<String>,
+    #[serde(default)]
+    pub is_deleted: bool,
+    #[serde(default)]
+    pub prices: Prices,
+}
+
+impl Variant {
+    pub fn sku(&self) -> Option<&str> {
+        self.sku.as_deref().filter(|s| !s.is_empty())
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Prices {
+    #[serde(default)]
+    pub prices: Vec<PriceSet>,
+}
+
+impl Prices {
+    fn own_currency(&self) -> Option<&PresentmentPrice> {
+        self.prices
+            .iter()
+            .flat_map(|p| p.presentment_prices.iter())
+            .find(|p| p.default_currency)
+    }
+
+    /// The price of one delivery, e.g. `"20.35"`, discount included.
+    pub fn discounted(&self) -> Option<&str> {
+        self.own_currency()
+            .and_then(|p| p.discounted_price.as_deref())
+    }
+
+    pub fn currency(&self) -> Option<&str> {
+        self.own_currency()
+            .map(|p| p.currency.as_str())
+            .filter(|c| !c.is_empty())
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PriceSet {
+    #[serde(default)]
+    pub presentment_prices: Vec<PresentmentPrice>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PresentmentPrice {
+    #[serde(default)]
+    pub currency: String,
+    #[serde(default)]
+    pub default_currency: bool,
+    #[serde(default)]
+    pub discounted_price: Option<String>,
+}
+
+/// `/product_search` paginates with `page` and a `has_more` flag, not with a cursor.
+#[derive(Debug, Deserialize)]
+pub struct ProductSearchPage {
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default)]
+    pub products: Vec<Product>,
+}
+
+#[cfg(test)]
+mod product_tests {
+    use super::*;
+
+    /// Trimmed from a live `/product_search` answer: a DE-only drink, the drink and
+    /// powder that share the title "Classic Choco", the free shaker, and the only
+    /// product with two variants.
+    const FIXTURE: &str = include_str!("../tests/fixtures/product_search.json");
+
+    fn products() -> Vec<Product> {
+        serde_json::from_str(FIXTURE).unwrap()
+    }
+
+    #[test]
+    fn reads_the_product_search_payload() {
+        let products = products();
+        assert_eq!(products.len(), 5);
+        let straw = &products[0];
+        assert_eq!(straw.title, "Fruity Strawberry");
+        assert_eq!(straw.product_id(), "9047084466488");
+        assert_eq!(straw.kind, "Drink");
+        let variant = straw.variant().unwrap();
+        assert_eq!(variant.id, 47997692674360, "the Shopify variant id");
+        assert_eq!(variant.sku(), Some("60002_DE"));
+        assert_eq!(
+            variant.prices.discounted(),
+            Some("20.35"),
+            "the EUR price, not the PLN one"
+        );
+        assert_eq!(variant.prices.currency(), Some("EUR"));
+    }
+
+    #[test]
+    fn the_free_shaker_is_not_offered() {
+        let products = products();
+        let shaker = products.iter().find(|p| p.title == "Basic Shaker").unwrap();
+        assert!(!shaker.is_offered());
+        assert!(products[0].is_offered());
+    }
+
+    #[test]
+    fn a_product_with_two_variants_offers_one() {
+        let products = products();
+        let deposit = products
+            .iter()
+            .find(|p| p.title == "Bottle deposit")
+            .unwrap();
+        assert_eq!(deposit.variants.len(), 2);
+        assert_eq!(deposit.variant().map(|v| v.id), Some(48983435346232));
+    }
+
+    #[test]
+    fn a_deleted_variant_is_not_offered() {
+        let product: Product = serde_json::from_value(serde_json::json!({
+            "external_product_id": 1,
+            "variants": [
+                { "id": 10, "is_deleted": true },
+                { "id": 11, "is_deleted": false }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(product.variant().map(|v| v.id), Some(11));
+        let none: Product = serde_json::from_value(serde_json::json!({
+            "external_product_id": 1,
+            "variants": [{ "id": 10, "is_deleted": true }]
+        }))
+        .unwrap();
+        assert!(none.variant().is_none());
+    }
+
+    #[test]
+    fn blank_skus_and_missing_prices_stay_absent() {
+        let variant: Variant = serde_json::from_value(serde_json::json!({
+            "id": 1, "sku": "", "prices": {}
+        }))
+        .unwrap();
+        assert_eq!(variant.sku(), None);
+        assert_eq!(variant.prices.discounted(), None);
+        assert_eq!(variant.prices.currency(), None);
+    }
+
+    #[test]
+    fn address_labels_distinguish_two_streets() {
+        let address: Address = serde_json::from_value(serde_json::json!({
+            "id": 1, "address1": "rue de Mont 17", "zip": "5330", "city": "Maillen",
+            "country_code": "BE"
+        }))
+        .unwrap();
+        assert_eq!(address.label(), "rue de Mont 17, 5330 Maillen, (BE)");
+
+        let bare: Address = serde_json::from_value(serde_json::json!({"id": 7})).unwrap();
+        assert_eq!(bare.label(), "address 7");
+    }
 }

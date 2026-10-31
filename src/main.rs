@@ -8,10 +8,10 @@ mod ui;
 use anyhow::{Result, bail};
 
 use api::{Client, SessionEnd};
-use catalogue::Catalogue;
+use catalogue::{Catalogue, Target, targets};
 use login::Session;
-use models::{Charge, Subscription};
-use ui::Action;
+use models::{Address, Charge, Plan, Product, Subscription};
+use ui::{Action, Choice};
 
 fn main() -> Result<()> {
     match run() {
@@ -36,13 +36,18 @@ fn run() -> Result<()> {
     client.check_alive()?;
 
     // The live subscription list, then the queued deliveries and the plan catalogue.
-    // The catalogue is fetched whole — including the one-time plans a future
-    // "add a subscription" screen will need — and lives in memory from here on.
+    // The catalogue is fetched whole — including the one-time plans a new
+    // subscription can offer — and lives in memory from here on. Addresses and
+    // products are only needed to create a subscription, so they are fetched the
+    // first time that is asked for: `/product_search` is nearly a megabyte, and most
+    // runs never add anything.
     let mut subs = client.subscriptions()?;
     // Queued deliveries, needed to skip one: Recharge skips a line on a charge,
     // not a date on a subscription.
     let mut charges = client.charges()?;
     let catalogue = Catalogue::new(client.plans()?);
+    let mut addresses: Option<Vec<Address>> = None;
+    let mut products: Option<Vec<Product>> = None;
 
     loop {
         ensure_session(&session)?;
@@ -52,13 +57,30 @@ fn run() -> Result<()> {
             subs.len(),
             catalogue.total(),
         );
-        if subs.is_empty() {
-            ui::info("No subscriptions on this account.");
-            return Ok(());
-        }
 
-        let Some(index) = ui::choose_subscription(&mut subs)? else {
-            return Ok(());
+        let index = match ui::choose_subscription(&mut subs)? {
+            Choice::Quit => return Ok(()),
+            Choice::NewSubscription => {
+                if addresses.is_none() {
+                    addresses = Some(client.addresses()?);
+                }
+                if products.is_none() {
+                    products = Some(client.products()?);
+                }
+                add_subscription(
+                    &client,
+                    &catalogue,
+                    &charges,
+                    addresses.as_deref().unwrap_or_default(),
+                    products.as_deref().unwrap_or_default(),
+                )?;
+                // A creation adds a line to a queued delivery as well as a
+                // subscription; both lists have to be refetched.
+                subs = client.subscriptions()?;
+                charges = client.charges()?;
+                continue;
+            }
+            Choice::Subscription(index) => index,
         };
         let sub = subs[index].clone();
 
@@ -100,6 +122,116 @@ fn ensure_session(session: &Session) -> Result<()> {
         return Err(SessionEnd::Expired.into());
     }
     Ok(())
+}
+
+/// Walks the new-subscription screen and sends nothing until the user confirms.
+fn add_subscription(
+    client: &Client,
+    catalogue: &Catalogue,
+    charges: &[Charge],
+    addresses: &[Address],
+    products: &[Product],
+) -> Result<()> {
+    let Some(address) = ui::choose_address(addresses)? else {
+        ui::info("No shipping address to deliver to — add one in the portal.");
+        return Ok(());
+    };
+    let address = &addresses[address];
+    let targets = targets(products, catalogue);
+    let Some(target) = ui::choose_target(&targets)? else {
+        ui::info("No product on this store can be subscribed to.");
+        return Ok(());
+    };
+    let target = &targets[target];
+    let Some(plan) = ui::choose_target_plan(catalogue, target)? else {
+        ui::info("That product has no subscription plan.");
+        return Ok(());
+    };
+    let quantity = ui::ask_new_quantity()?;
+
+    // Default the first delivery to the next one queued *for this address*, so the
+    // new line rides in a box that is going out anyway. A charge ships to a single
+    // address: picking the account's earliest date instead would open a second box
+    // on the same day for the other address.
+    let Some(first_delivery) = ui::ask_first_delivery(next_delivery(charges, address.id))? else {
+        ui::info("Nothing changed.");
+        return Ok(());
+    };
+
+    let after = format!(
+        "{}× {} · {} · first delivery {} · to {}",
+        quantity,
+        target.product.title,
+        plan.short_interval(),
+        first_delivery,
+        address.label()
+    );
+    if !ui::confirm_change("no subscription", &after)? {
+        ui::info("Nothing changed.");
+        return Ok(());
+    }
+
+    let subscription = client.create_subscription(&subscription_body(
+        address,
+        target,
+        plan,
+        quantity,
+        &first_delivery,
+    ))?;
+    ui::info(&format!(
+        "{} is now {} ({}× / {}), next {}.",
+        subscription.title(),
+        subscription.status,
+        subscription.quantity,
+        subscription.interval(),
+        subscription
+            .next_charge_scheduled_at
+            .as_deref()
+            .unwrap_or("-")
+    ));
+    Ok(())
+}
+
+/// The date the next queued delivery at `address_id` is scheduled for, if any — the
+/// default first delivery for a new subscription.
+fn next_delivery(charges: &[Charge], address_id: u64) -> Option<&str> {
+    charges
+        .iter()
+        .filter(|c| c.is_queued())
+        .filter(|c| c.address_id == Some(address_id))
+        .filter_map(|c| c.scheduled_at.as_deref())
+        // A charge without a date must not win: `None` sorts before every date.
+        .min()
+}
+
+/// The create call's body.
+///
+/// `plan_id` alone is not enough. Recharge does not check it, and an id it does not
+/// know is dropped without an error, which leaves a subscription with no interval at
+/// all — so the interval is sent explicitly as well, from the plan that was picked,
+/// and a stale plan id degrades to the right cadence instead of an inert
+/// subscription. `plan_id` still goes along: it pins the discount the plan carries.
+fn subscription_body(
+    address: &Address,
+    target: &Target,
+    plan: &Plan,
+    quantity: u32,
+    first_delivery: &str,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "address_id": address.id,
+        "external_product_id": { "ecommerce": target.product.product_id() },
+        "external_variant_id": { "ecommerce": target.variant.id.to_string() },
+        "plan_id": plan.id,
+        "quantity": quantity,
+        "next_charge_scheduled_at": first_delivery,
+    });
+    if let Some((frequency, unit)) = plan.interval() {
+        body["order_interval_frequency"] = frequency.into();
+        body["order_interval_unit"] = unit.into();
+        body["charge_interval_frequency"] = frequency.into();
+    }
+    body
 }
 
 fn change_frequency(client: &Client, catalogue: &Catalogue, sub: &Subscription) -> Result<()> {
@@ -355,5 +487,141 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.subscription_ids().collect::<Vec<_>>(), vec![11]);
+    }
+
+    fn address() -> Address {
+        serde_json::from_value(serde_json::json!({
+            "id": 174179223, "address1": "rue de Mont 17", "zip": "5330",
+            "city": "Maillen", "country_code": "BE"
+        }))
+        .unwrap()
+    }
+
+    fn product() -> Product {
+        serde_json::from_str(
+            r#"{
+                "external_product_id": 9047084663096,
+                "title": "Happy Banana",
+                "type": "Drink",
+                "variants": [{ "id": 47997693198648, "sku": "006_NL" }]
+            }"#,
+        )
+        .unwrap()
+    }
+
+    fn plan() -> Plan {
+        serde_json::from_value(serde_json::json!({
+            "id": 20111876,
+            "type": "subscription",
+            "title": "Delivery every 6 weeks with 15% discount",
+            "external_product_id": { "ecommerce": "9047084663096" },
+            "subscription_preferences": {
+                "order_interval_frequency": 6,
+                "interval_unit": "week",
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_create_payload_carries_the_ids_and_the_interval() {
+        let product = product();
+        let target = Target {
+            product: &product,
+            variant: product.variant().unwrap(),
+        };
+        let body = subscription_body(&address(), &target, &plan(), 2, "2026-11-02");
+        assert_eq!(body["address_id"], 174179223);
+        assert_eq!(body["external_product_id"]["ecommerce"], "9047084663096");
+        assert_eq!(body["external_variant_id"]["ecommerce"], "47997693198648");
+        assert_eq!(body["plan_id"], 20111876);
+        assert_eq!(body["quantity"], 2);
+        assert_eq!(body["next_charge_scheduled_at"], "2026-11-02");
+        // Recharge drops an unknown `plan_id` without an error, which leaves a
+        // subscription with no interval; sending these alongside is what keeps the
+        // cadence when that happens.
+        assert_eq!(body["order_interval_frequency"], 6);
+        assert_eq!(body["order_interval_unit"], "week");
+        assert_eq!(body["charge_interval_frequency"], 6);
+    }
+
+    #[test]
+    fn a_plan_without_an_interval_sends_no_interval_fields() {
+        let product = product();
+        let target = Target {
+            product: &product,
+            variant: product.variant().unwrap(),
+        };
+        let onetime: Plan = serde_json::from_value(serde_json::json!({
+            "id": 7, "type": "onetime", "title": "Onetime",
+            "external_product_id": { "ecommerce": "9047084663096" },
+        }))
+        .unwrap();
+        let body = subscription_body(&address(), &target, &onetime, 1, "2026-11-02");
+        assert!(body.get("order_interval_frequency").is_none());
+        assert!(body.get("order_interval_unit").is_none());
+        assert!(body.get("charge_interval_frequency").is_none());
+        assert_eq!(body["plan_id"], 7);
+    }
+
+    fn queued(id: u64, at: &str, address_id: u64) -> Charge {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "status": "queued", "scheduled_at": at, "address_id": address_id
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_default_first_delivery_comes_from_a_charge_at_the_chosen_address() {
+        // A charge ships to one address; two subscriptions on different addresses
+        // never share a box, so another address's date must not be offered as the
+        // default — it would silently open a second delivery on the same day.
+        let charges = vec![
+            Charge {
+                status: Some("success".into()),
+                ..queued(1, "2026-10-01", 174179223)
+            },
+            queued(2, "2026-11-02", 174179223),
+            queued(3, "2026-11-09", 174179223),
+            queued(4, "2026-11-05", 232129195),
+        ];
+        assert_eq!(next_delivery(&charges, 174179223), Some("2026-11-02"));
+        assert_eq!(next_delivery(&charges, 232129195), Some("2026-11-05"));
+        assert_eq!(next_delivery(&charges, 999), None);
+    }
+
+    #[test]
+    fn a_charge_without_a_date_or_address_is_never_the_default() {
+        let undated: Charge = serde_json::from_value(serde_json::json!({
+            "id": 1, "status": "queued", "scheduled_at": null, "address_id": 7
+        }))
+        .unwrap();
+        let no_address: Charge = serde_json::from_value(serde_json::json!({
+            "id": 2, "status": "queued", "scheduled_at": "2026-11-02"
+        }))
+        .unwrap();
+        assert_eq!(next_delivery(&[undated, no_address], 7), None);
+    }
+
+    #[test]
+    fn the_menu_offers_a_new_subscription_and_a_way_out_with_nothing_to_list() {
+        // The old code returned early on an empty account, which made "start your
+        // first subscription" unreachable exactly where it was needed most. The two
+        // rows after the (empty) list are the entry and Quit.
+        let mut subs: Vec<Subscription> = Vec::new();
+        let (rows, new_at) = ui::subscription_menu(&mut subs);
+        assert_eq!(new_at, 0, "no subscriptions, so the entry comes first");
+        assert_eq!(rows.len(), 2, "the entry, then Quit");
+        assert!(rows[new_at].contains("New subscription"));
+
+        let mut subs: Vec<Subscription> = serde_json::from_value(serde_json::json!([
+            {"id": 1, "status": "active", "order_interval_frequency": 6,
+             "order_interval_unit": "week"}
+        ]))
+        .unwrap();
+        let (rows, new_at) = ui::subscription_menu(&mut subs);
+        assert_eq!(new_at, 1, "the entry sits directly below the list");
+        assert_eq!(rows.len(), 3);
+        assert!(rows[2].contains("Quit"));
     }
 }

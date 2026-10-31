@@ -1,0 +1,219 @@
+[
+ {
+  "external_product_id": 9047084466488,
+  "title": "Fruity Strawberry",
+  "type": "Drink",
+  "handle": "drink-fruity-strawberry-de",
+  "is_published": true,
+  "is_deleted": false,
+  "in_recharge": true,
+  "tags": [
+   "has-selling-plan",
+   "show-in-collection"
+  ],
+  "variants": [
+   {
+    "id": 47997692674360,
+    "sku": "60002_DE",
+    "is_deleted": false,
+    "prices": {
+     "prices": [
+      {
+       "presentment_prices": [
+        {
+         "currency": "EUR",
+         "default_currency": true,
+         "discounted_price": "20.35"
+        },
+        {
+         "currency": "PLN",
+         "default_currency": false,
+         "discounted_price": "89.48"
+        }
+       ]
+      }
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "external_product_id": 15061584347510,
+  "title": "Classic Choco",
+  "type": "Powder",
+  "handle": "powder-classic-choco",
+  "is_published": true,
+  "is_deleted": false,
+  "in_recharge": true,
+  "tags": [
+   "free-shaker",
+   "has-selling-plan",
+   "online-exclusive",
+   "show-in-collection"
+  ],
+  "variants": [
+   {
+    "id": 55217672946038,
+    "sku": "40002b",
+    "is_deleted": false,
+    "prices": {
+     "prices": [
+      {
+       "presentment_prices": [
+        {
+         "currency": "EUR",
+         "default_currency": true,
+         "discounted_price": "23.79"
+        },
+        {
+         "currency": "PLN",
+         "default_currency": false,
+         "discounted_price": "104.62"
+        }
+       ]
+      }
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "external_product_id": 9047083123000,
+  "title": "Classic Choco",
+  "type": "Drink",
+  "handle": "drink-classic-choco-nl",
+  "is_published": true,
+  "is_deleted": false,
+  "in_recharge": true,
+  "tags": [
+   "has-selling-plan",
+   "show-in-collection"
+  ],
+  "variants": [
+   {
+    "id": 47997691232568,
+    "sku": "002_NL",
+    "is_deleted": false,
+    "prices": {
+     "prices": [
+      {
+       "presentment_prices": [
+        {
+         "currency": "EUR",
+         "default_currency": true,
+         "discounted_price": "20.35"
+        },
+        {
+         "currency": "PLN",
+         "default_currency": false,
+         "discounted_price": "89.49"
+        }
+       ]
+      }
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "external_product_id": 9047080173880,
+  "title": "Basic Shaker",
+  "type": "Shaker",
+  "handle": "basic-shaker",
+  "is_published": true,
+  "is_deleted": false,
+  "in_recharge": true,
+  "tags": [
+   "free-shaker",
+   "hide-in-recharge",
+   "max-cart-quantity-1",
+   "online-exclusive",
+   "show-in-collection"
+  ],
+  "variants": [
+   {
+    "id": 47997690052920,
+    "sku": "50002",
+    "is_deleted": false,
+    "prices": {
+     "prices": [
+      {
+       "presentment_prices": [
+        {
+         "currency": "EUR",
+         "default_currency": true,
+         "discounted_price": "4.99"
+        },
+        {
+         "currency": "PLN",
+         "default_currency": false,
+         "discounted_price": "21.94"
+        }
+       ]
+      }
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "external_product_id": 9476521591096,
+  "title": "Bottle deposit",
+  "type": "Deposit",
+  "handle": "bottle-deposit-de",
+  "is_published": true,
+  "is_deleted": false,
+  "in_recharge": true,
+  "tags": [
+   ""
+  ],
+  "variants": [
+   {
+    "id": 48983435346232,
+    "sku": "1000022",
+    "is_deleted": false,
+    "prices": {
+     "prices": [
+      {
+       "presentment_prices": [
+        {
+         "currency": "EUR",
+         "default_currency": true,
+         "discounted_price": "0.25"
+        },
+        {
+         "currency": "PLN",
+         "default_currency": false,
+         "discounted_price": "1.10"
+        }
+       ]
+      }
+     ]
+    }
+   },
+   {
+    "id": 48983435379000,
+    "sku": "1000019",
+    "is_deleted": false,
+    "prices": {
+     "prices": [
+      {
+       "presentment_prices": [
+        {
+         "currency": "EUR",
+         "default_currency": true,
+         "discounted_price": "0.25"
+        },
+        {
+         "currency": "PLN",
+         "default_currency": false,
+         "discounted_price": "1.10"
+        }
+       ]
+      }
+     ]
+    }
+   }
+  ]
+ }
+]
