@@ -144,18 +144,30 @@ fn extract_identifier(page: &str) -> Result<String> {
     Ok(rest[..end].to_string())
 }
 
-/// `https://yfood.com/tools/recurring/portal/<hash>?token=<t>` → (`<hash>`, `<t>`)
+/// Pulls the customer hash and portal token out of a portal link.
+///
+/// The link has two shapes, and both are real:
+/// `/tools/recurring/portal/<hash>?token=<t>` and
+/// `/tools/recurring/portal/<hash>/<page>?token=<t>`.
+///
+/// The hash is the segment *after* `portal`, never the last one: the last one is
+/// the page (`schedule`, `subscriptions`, …). Taking it produced
+/// `customers/schedule/access`, which Recharge answers with
+/// `422 {"errors":"Customer does not exist"}`.
 fn parse_redirect(url: &str) -> Result<(String, String)> {
     let (path, query) = url.split_once('?').context("unexpected portal link")?;
-    let hash = path
-        .rsplit('/')
-        .next()
-        .filter(|h| !h.is_empty())
-        .context("unexpected portal link")?;
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let portal = segments
+        .iter()
+        .rposition(|s| *s == "portal")
+        .context("unexpected portal link (no /portal/ in it)")?;
+    let hash = segments
+        .get(portal + 1)
+        .context("unexpected portal link (no customer hash)")?;
     let token = query
         .split('&')
         .find_map(|kv| kv.strip_prefix("token="))
-        .context("unexpected portal link")?;
+        .context("unexpected portal link (no token)")?;
     Ok((hash.to_string(), token.to_string()))
 }
 
@@ -177,13 +189,38 @@ mod tests {
         assert!(err.to_string().contains("login page has changed"));
     }
 
+    const HASH: &str = "d456ed7b14359ba48be310d211df76";
+
     #[test]
-    fn pulls_the_customer_hash_and_token_out_of_the_redirect() {
-        let (hash, token) = parse_redirect(
-            "https://yfood.com/tools/recurring/portal/d456ed7b14359ba48be310d211df76?token=a5256558",
-        )
+    fn pulls_the_customer_hash_and_token_out_of_a_plain_portal_link() {
+        let (hash, token) = parse_redirect(&format!(
+            "https://yfood.com/tools/recurring/portal/{HASH}?token=a5256558"
+        ))
         .unwrap();
-        assert_eq!(hash, "d456ed7b14359ba48be310d211df76");
+        assert_eq!(hash, HASH);
         assert_eq!(token, "a5256558");
+    }
+
+    #[test]
+    fn pulls_the_hash_out_of_a_link_that_names_a_page() {
+        // The shape `/portal_access` returns. The last segment is the page, so
+        // taking it would post to customers/schedule/access and get a 422.
+        for page in ["schedule", "subscriptions", "overview", "orders"] {
+            let (hash, token) = parse_redirect(&format!(
+                "https://yfood.com/tools/recurring/portal/{HASH}/{page}?token=a5256558"
+            ))
+            .unwrap();
+            assert_eq!(hash, HASH, "page {page} must not be mistaken for the hash");
+            assert_eq!(token, "a5256558");
+        }
+    }
+
+    #[test]
+    fn rejects_portal_links_it_cannot_read() {
+        assert!(
+            parse_redirect(&format!("https://yfood.com/tools/recurring/portal/{HASH}")).is_err()
+        );
+        assert!(parse_redirect("https://yfood.com/tools/recurring/portal/?token=x").is_err());
+        assert!(parse_redirect("https://yfood.com/tools/recurring/nothing?token=x").is_err());
     }
 }
