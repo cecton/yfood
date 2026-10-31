@@ -1,0 +1,220 @@
+use anyhow::{Context, Result};
+use console::Term;
+use dialoguer::{Confirm, Input, Select, theme::ColorfulTheme};
+
+use crate::catalogue::Catalogue;
+use crate::models::{Plan, Subscription};
+
+fn theme() -> ColorfulTheme {
+    ColorfulTheme::default()
+}
+
+fn term() -> Term {
+    Term::buffered_stderr()
+}
+
+/// Prompts fail rather than panic when there is no terminal, so `yfood | tee log`
+/// and friends get one readable line instead of a stack trace.
+fn pick(prompt: &str, items: &[String], default: usize) -> Result<usize> {
+    Select::with_theme(&theme())
+        .with_prompt(prompt)
+        .items(items)
+        .default(default)
+        .interact_on(&term())
+        .context("this needs an interactive terminal")
+}
+
+fn confirm(prompt: &str) -> Result<bool> {
+    Confirm::with_theme(&theme())
+        .with_prompt(prompt)
+        .default(false)
+        .interact_on(&term())
+        .context("this needs an interactive terminal")
+}
+
+fn ask<T>(prompt: &str, default: Option<T>) -> Result<T>
+where
+    T: Clone + std::str::FromStr + ToString,
+    <T as std::str::FromStr>::Err: ToString,
+{
+    let theme = theme();
+    let mut input = Input::<T>::with_theme(&theme).with_prompt(prompt);
+    if let Some(d) = default {
+        input = input.default(d);
+    }
+    input
+        .interact_text_on(&term())
+        .context("this needs an interactive terminal")
+}
+
+pub fn subscription_line(sub: &Subscription) -> String {
+    let next = sub
+        .next_charge_scheduled_at
+        .clone()
+        .unwrap_or_else(|| "—".into());
+    format!(
+        "{:<5} {:<20} {:>2}× / {:<7} next {:<10} {}",
+        sub.id,
+        truncate(sub.title(), 20),
+        sub.quantity,
+        sub.interval(),
+        next,
+        sub.status
+    )
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+pub enum Action {
+    Frequency,
+    Quantity,
+    Skip,
+    Cancel,
+    Activate,
+    Portal,
+    Back,
+}
+
+pub fn choose_action(sub: &Subscription) -> Result<Action> {
+    let mut labels = vec![
+        "Change how often it is delivered".to_string(),
+        format!("Change quantity (now {})", sub.quantity),
+        "Skip the next delivery".to_string(),
+    ];
+    if sub.is_active() {
+        labels.push("Cancel this subscription".to_string());
+    } else {
+        labels.push("Reactivate this subscription".to_string());
+    }
+    labels.push("Open the full portal in a browser".to_string());
+    labels.push("Back".to_string());
+
+    Ok(
+        match pick(
+            &format!("What do you want to do with {}?", sub.label()),
+            &labels,
+            0,
+        )? {
+            0 => Action::Frequency,
+            1 => Action::Quantity,
+            2 => Action::Skip,
+            3 if sub.is_active() => Action::Cancel,
+            3 => Action::Activate,
+            4 => Action::Portal,
+            _ => Action::Back,
+        },
+    )
+}
+
+pub fn choose_subscription(subs: &[Subscription]) -> Result<Option<usize>> {
+    let mut items: Vec<String> = subs.iter().map(subscription_line).collect();
+    items.push("Quit".to_string());
+    let chosen = pick("Subscriptions", &items, 0)?;
+    Ok(if chosen == subs.len() {
+        None
+    } else {
+        Some(chosen)
+    })
+}
+
+/// Returns the picked plan, or `None` when the user backs out.
+pub fn choose_plan<'a>(catalogue: &'a Catalogue, sub: &Subscription) -> Result<Option<&'a Plan>> {
+    let plans = catalogue.subscription_plans_for(sub.product_id());
+    if plans.is_empty() {
+        return Ok(None);
+    }
+    let current = sub.interval();
+    let items: Vec<String> = plans
+        .iter()
+        .map(|p| {
+            let label = p.short_interval();
+            match p.interval() {
+                Some((n, unit)) if format!("{n} {unit}") == current => {
+                    format!("{label}  (current)")
+                }
+                _ => label,
+            }
+        })
+        .collect();
+    let default = plans
+        .iter()
+        .position(|p| {
+            p.interval()
+                .is_some_and(|(n, unit)| format!("{n} {unit}") == current)
+        })
+        .unwrap_or(0);
+    let chosen = pick(
+        &format!("Delivery frequency for {}", sub.title()),
+        &items,
+        default,
+    )?;
+    Ok(Some(plans[chosen]))
+}
+
+pub fn ask_quantity(current: u32) -> Result<Option<u32>> {
+    let qty: u32 = ask(
+        &format!("How many per delivery (now {current})"),
+        Some(current),
+    )?;
+    Ok(if qty == current { None } else { Some(qty) })
+}
+
+pub fn ask_cancel_reason() -> Result<String> {
+    let reason: String = ask(
+        "Reason (sent to yfood)",
+        Some("No longer needed".to_string()),
+    )?;
+    Ok(reason)
+}
+
+pub fn ask_skip_date(suggested: Option<&str>) -> Result<Option<String>> {
+    let default = suggested.map(str::to_string);
+    let date: String = ask("New date for the next delivery (YYYY-MM-DD)", default)?;
+    Ok(Some(date))
+}
+
+pub fn confirm_change(before: &str, after: &str) -> Result<bool> {
+    confirm(&format!("Change {} → {}?", before, after))
+}
+
+pub fn confirm_destructive(prompt: &str) -> Result<bool> {
+    confirm(prompt)
+}
+
+pub fn banner(session_email: &str, minutes_left: i64, subs: usize, plans: usize) {
+    let term = Term::stdout();
+    let _ = term.write_line(&format!(
+        "yfood · {session_email} · {minutes_left} min left · {subs} subscriptions · {plans} plans cached"
+    ));
+}
+
+pub fn info(msg: &str) {
+    let _ = Term::stdout().write_line(msg);
+}
+
+pub fn error(msg: &str) {
+    let _ = Term::stderr().write_line(&console::style(msg).red().to_string());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncates_long_titles_on_char_boundaries() {
+        assert_eq!(truncate("short", 20), "short");
+        let long = truncate("Fruity Collection Extra Long Name", 20);
+        assert_eq!(long.chars().count(), 20);
+        assert!(long.ends_with('…'));
+        // Multi-byte input must not panic.
+        assert_eq!(truncate("héllo wörld", 5).chars().count(), 5);
+    }
+}
