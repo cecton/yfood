@@ -7,8 +7,8 @@ use crate::models::{Plan, Product, Variant};
 /// Built once at startup and kept in memory for the life of the process: the
 /// catalogue is per-product and a frequency change only swaps `plan_id` on a
 /// subscription, so it never goes stale while the program is running. Holding all
-/// of it (including `onetime` plans) is what will let us add a "new subscription"
-/// screen without another round trip.
+/// of it (including `onetime` plans) is what lets the new-subscription screen pick
+/// a plan without another round trip.
 #[derive(Debug, Default)]
 pub struct Catalogue {
     all: Vec<Plan>,
@@ -41,9 +41,10 @@ impl Catalogue {
         self.all.len()
     }
 
-    /// Plans offered for a product, in display order. Includes `onetime` plans so a
-    /// future "add subscription" screen can offer them; the frequency menu filters
-    /// them out itself via [`Catalogue::subscription_plans_for`].
+    /// Plans offered for a product, in display order. Includes `onetime` plans so
+    /// the new-subscription screen can see everything the store offers; the
+    /// frequency menus filter them out themselves via
+    /// [`Catalogue::subscription_plans_for`].
     pub fn plans_for(&self, product_id: Option<&str>) -> impl Iterator<Item = &Plan> {
         product_id
             .and_then(|p| self.by_product.get(p))
@@ -143,7 +144,8 @@ mod tests {
             plan(1, "onetime", "111", None),
             plan(2, "subscription", "111", Some(6)),
         ]);
-        // The catalogue keeps everything, for the future "add a subscription" screen.
+        // The catalogue keeps everything, so the new-subscription screen can see
+        // all of it; a frequency menu must not offer the one-time plan.
         assert_eq!(cat.plans_for(Some("111")).count(), 2);
         // A frequency menu must not offer the one-time plan.
         let menu: Vec<u64> = cat

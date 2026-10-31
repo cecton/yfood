@@ -105,8 +105,9 @@ The create body carries the plan id *and* the plan's interval. Recharge does not
 validate `plan_id`, and an id it does not recognise is dropped without an error,
 which leaves a subscription with no delivery interval at all; sending the interval
 explicitly means a stale plan id only costs the discount, not the cadence. The
-first delivery defaults to the date of the next queued charge, so the new line joins
-a box that is shipping anyway.
+first delivery defaults to the date of the next queued charge *at the chosen
+address* — a charge ships to a single address — so the new line joins a box that is
+shipping anyway instead of opening a second one on the same day.
 
 Every other request sends `X-Recharge-Version: 2021-11`, which pins the response
 shape (decimal strings for prices, integer frequencies, `YYYY-MM-DD` dates,

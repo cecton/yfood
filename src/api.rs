@@ -186,8 +186,8 @@ impl Client {
         )
     }
 
-    /// The full plan catalogue, including the `onetime` plans that a future
-    /// "add a subscription" screen needs. Only ever fetched unfiltered: filtering
+    /// The full plan catalogue, including the `onetime` plans the catalogue keeps
+    /// alongside the subscription ones. Only ever fetched unfiltered: filtering
     /// `/plans` by product id truncates at one page and silently loses plans.
     pub fn plans(&self) -> Result<Vec<Plan>> {
         self.paginate(&format!("{API_BASE}/plans"), &[], |p: PlanPage| {
