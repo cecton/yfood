@@ -20,6 +20,10 @@ const PAGE_SIZE: &str = "250";
 /// `has_more` would loop forever rather than a real catalogue end.
 const MAX_PRODUCT_PAGES: u32 = 20;
 
+fn address_body(address_id: u64) -> serde_json::Value {
+    serde_json::json!({ "address_id": address_id })
+}
+
 /// Recharge reports a rejected write as `{"errors": …}`, where the value is a string,
 /// a list of strings, or a map of either. This flattens whatever arrives into one
 /// line: "http status: 422" is not an answer, and a refused subscription carries the
@@ -217,6 +221,18 @@ impl Client {
             .context("the subscription was not returned")
     }
 
+    /// Moves one subscription to another saved address. `PUT /addresses/{id}` is not
+    /// it: that edits the address itself and moves every subscription on it.
+    pub fn change_subscription_address(&self, id: u64, address_id: u64) -> Result<Subscription> {
+        let resp: crate::models::SubscriptionEnvelope = self.send(
+            "POST",
+            &format!("{API_BASE}/subscriptions/{id}/change_address"),
+            Some(address_body(address_id)),
+        )?;
+        resp.subscription
+            .context("the subscription was not returned")
+    }
+
     /// The queued deliveries. Skipping works on these, not on subscriptions.
     pub fn charges(&self) -> Result<Vec<Charge>> {
         self.paginate(
@@ -338,6 +354,11 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn change_address_body_names_the_address() {
+        assert_eq!(address_body(42), serde_json::json!({ "address_id": 42 }));
+    }
 
     #[test]
     fn unauthorized_is_reported_as_an_expired_session() {

@@ -93,6 +93,7 @@ fn truncate(s: &str, max: usize) -> String {
 pub enum Action {
     Frequency,
     Quantity,
+    Address,
     Skip,
     Cancel,
     Activate,
@@ -104,6 +105,7 @@ pub fn choose_action(sub: &Subscription) -> Result<Action> {
     let mut labels = vec![
         "Change how often it is delivered".to_string(),
         format!("Change quantity (now {})", sub.quantity),
+        "Change the delivery address".to_string(),
         "Skip the next delivery".to_string(),
     ];
     if sub.is_active() {
@@ -122,10 +124,11 @@ pub fn choose_action(sub: &Subscription) -> Result<Action> {
         )? {
             0 => Action::Frequency,
             1 => Action::Quantity,
-            2 => Action::Skip,
-            3 if sub.is_active() => Action::Cancel,
-            3 => Action::Activate,
-            4 => Action::Portal,
+            2 => Action::Address,
+            3 => Action::Skip,
+            4 if sub.is_active() => Action::Cancel,
+            4 => Action::Activate,
+            5 => Action::Portal,
             _ => Action::Back,
         },
     )
@@ -212,12 +215,21 @@ fn nav(index: usize, options: usize) -> Nav<usize> {
     }
 }
 
-/// Returns the address to deliver to. Only asked when the account has several; a
-/// single address is not worth a menu.
-pub fn choose_address(addresses: &[Address]) -> Result<Nav<usize>> {
-    let mut labels: Vec<String> = addresses.iter().map(Address::label).collect();
+/// Returns the address to deliver to. `current` is the address a subscription being
+/// moved ships to now, and that row is marked; a new subscription passes `None`. The
+/// new-subscription screen only asks when the account has several addresses.
+pub fn choose_address(addresses: &[Address], current: Option<u64>) -> Result<Nav<usize>> {
+    let mut labels: Vec<String> = addresses.iter().map(|a| address_row(a, current)).collect();
     labels.push(BACK.to_string());
     Ok(nav(pick("Deliver to", &labels, 0)?, addresses.len()))
+}
+
+fn address_row(address: &Address, current: Option<u64>) -> String {
+    if current == Some(address.id) {
+        format!("{}  (current)", address.label())
+    } else {
+        address.label()
+    }
 }
 
 /// `"Fruity Strawberry    Drink   60002_DE   20.35 EUR"` — the title alone is not
@@ -415,6 +427,16 @@ pub fn error(msg: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn address_rows_mark_the_current_one() {
+        let address = |id| -> Address {
+            serde_json::from_value(serde_json::json!({ "id": id, "city": "Maillen" })).unwrap()
+        };
+        assert_eq!(address_row(&address(1), Some(1)), "Maillen  (current)");
+        assert_eq!(address_row(&address(2), Some(1)), "Maillen");
+        assert_eq!(address_row(&address(2), None), "Maillen");
+    }
 
     #[test]
     fn menu_sorts_active_first_then_date_then_title() {

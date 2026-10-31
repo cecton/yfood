@@ -39,8 +39,8 @@ fn run() -> Result<()> {
     // The catalogue is fetched whole — including the one-time plans a new
     // subscription can offer — and lives in memory from here on. The products are
     // fetched once as well: the menus mark out-of-stock rows from them, and that
-    // snapshot lasts the session. Addresses are only needed to create a subscription,
-    // so they are fetched the first time that is asked for.
+    // snapshot lasts the session. Addresses are only needed to create or move a
+    // subscription, so they are fetched the first time one of those is asked for.
     let mut subs = client.subscriptions()?;
     // Queued deliveries, needed to skip one: Recharge skips a line on a charge,
     // not a date on a subscription.
@@ -62,15 +62,12 @@ fn run() -> Result<()> {
         let index = match ui::choose_subscription(&mut subs, &stock)? {
             Choice::Quit => return Ok(()),
             Choice::NewSubscription => {
-                if addresses.is_none() {
-                    addresses = Some(client.addresses()?);
-                }
                 add_subscription(
                     &client,
                     &catalogue,
                     &subs,
                     &charges,
-                    addresses.as_deref().unwrap_or_default(),
+                    cached_addresses(&client, &mut addresses)?,
                     &products,
                 )?;
                 // A creation adds a line to a queued delivery as well as a
@@ -87,6 +84,9 @@ fn run() -> Result<()> {
             Action::Back => {}
             Action::Frequency => change_frequency(&client, &catalogue, &sub)?,
             Action::Quantity => change_quantity(&client, &sub)?,
+            Action::Address => {
+                change_address(&client, cached_addresses(&client, &mut addresses)?, &sub)?
+            }
             Action::Skip => skip_delivery(&client, &charges, &subs, &sub)?,
             Action::Cancel => cancel(&client, &sub)?,
             Action::Activate => activate(&client, &sub)?,
@@ -121,6 +121,17 @@ fn ensure_session(session: &Session) -> Result<()> {
         return Err(SessionEnd::Expired.into());
     }
     Ok(())
+}
+
+/// The session's addresses, fetched the first time anything needs them.
+fn cached_addresses<'a>(
+    client: &Client,
+    cache: &'a mut Option<Vec<Address>>,
+) -> Result<&'a [Address]> {
+    if cache.is_none() {
+        *cache = Some(client.addresses()?);
+    }
+    Ok(cache.as_deref().unwrap_or_default())
 }
 
 /// The steps of the new-subscription screen, in the order they are passed through.
@@ -172,7 +183,7 @@ fn add_subscription(
     // `next` is the step to move to, or `None` for Back.
     let first_delivery = loop {
         let next = match step {
-            Step::Address => match ui::choose_address(addresses)? {
+            Step::Address => match ui::choose_address(addresses, None)? {
                 Nav::Pick(i) => {
                     address = i;
                     Some(Step::Product)
@@ -377,6 +388,33 @@ fn change_quantity(client: &Client, sub: &Subscription) -> Result<()> {
         "{} is now {}×.",
         updated.title(),
         updated.quantity
+    ));
+    Ok(())
+}
+
+fn change_address(client: &Client, addresses: &[Address], sub: &Subscription) -> Result<()> {
+    let Nav::Pick(index) = ui::choose_address(addresses, sub.address_id)? else {
+        return Ok(());
+    };
+    let new = &addresses[index];
+    if sub.address_id == Some(new.id) {
+        ui::info("That is already the delivery address.");
+        return Ok(());
+    }
+    let before = addresses
+        .iter()
+        .find(|a| Some(a.id) == sub.address_id)
+        .map(Address::label)
+        .unwrap_or_else(|| "(unknown address)".to_string());
+    if !ui::confirm_change(&before, &new.label())? {
+        ui::info("Nothing changed.");
+        return Ok(());
+    }
+    let updated = client.change_subscription_address(sub.id, new.id)?;
+    ui::info(&format!(
+        "{} now ships to {}.",
+        updated.title(),
+        new.label()
     ));
     Ok(())
 }

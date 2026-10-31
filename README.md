@@ -15,6 +15,8 @@ storefront API with the resulting one-hour access token.
   delivery date, and it joins a box that is already going out where it can.
 - Change how often a subscription is delivered.
 - Change the quantity.
+- Move a subscription to another of your saved addresses; the one it ships to now is
+  marked in the list.
 - Skip a subscription's line on the next queued delivery; the others shipping
   in the same box are left alone.
 - Cancel, or reactivate, a subscription.
@@ -79,6 +81,7 @@ menus:  no requests; the plan catalogue is indexed in memory by product
 skip:   POST api.rechargeapps.com/charges/<id>/skip  {"purchase_item_ids":[<sub id>]}
 add:    GET  api.rechargeapps.com/addresses                       (first use only)
         POST api.rechargeapps.com/subscriptions?commit=true
+move:   POST api.rechargeapps.com/subscriptions/<id>/change_address  {"address_id":<id>}
 ```
 
 The whole plan catalogue is fetched once and kept in memory, so frequency menus
@@ -89,7 +92,8 @@ therefore skips the subscription's line on the queued charge, which moves it to 
 following delivery and leaves the rest of the box untouched.
 
 Creating a subscription needs `/addresses` for the `address_id` the create call
-insists on, fetched the first time the menu entry is used. `/product_search` supplies
+insists on, and moving one picks from the same list. It is fetched the first time
+either menu entry is used. `/product_search` supplies
 the Shopify variant ids; it is fetched at startup, since the menus mark out-of-stock
 rows from it. It is the one endpoint that does not answer on the pinned API version:
 it needs `X-Recharge-Version: 2021-01`, paginates with `page` and `has_more` instead

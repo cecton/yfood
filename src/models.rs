@@ -27,6 +27,8 @@ pub struct Subscription {
     pub external_product_id: Option<ExternalId>,
     #[serde(default)]
     pub external_variant_id: Option<ExternalId>,
+    #[serde(default)]
+    pub address_id: Option<u64>,
 }
 
 impl Subscription {
