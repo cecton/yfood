@@ -6,6 +6,7 @@ mod models;
 mod ui;
 
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use chrono::{Days, NaiveDate};
@@ -14,7 +15,7 @@ use api::{Client, SessionEnd};
 use catalogue::{Catalogue, Target, targets, title_groups};
 use login::Session;
 use models::{Address, Charge, Plan, Product, Subscription};
-use ui::{Action, Choice, DateOffer, Nav};
+use ui::{Action, Choice, DateOffer, Nav, RescheduleMode};
 
 fn main() -> Result<()> {
     match run() {
@@ -678,10 +679,10 @@ fn deliveries_by_date(subs: &[Subscription], addresses: &[Address]) -> Vec<Strin
         .collect()
 }
 
-/// Moves the next delivery of several subscriptions to one date. A box is the
-/// subscriptions at an address that share a date, so moving some of them apart from the
-/// rest is how it is split. `preselected` is the subscription ticked to start with.
-/// Each subscription is its own call: a failure is reported and the others still go.
+/// Moves the next delivery of several subscriptions to one date, or sends it now. A box
+/// is the subscriptions at an address that share a date, so moving some of them apart
+/// from the rest is how it is split. `preselected` is the subscription ticked to start
+/// with. Each subscription is its own call: a failure is reported and the others still go.
 fn reschedule_deliveries(
     client: &Client,
     charges: &[Charge],
@@ -714,6 +715,14 @@ fn reschedule_deliveries(
         return Ok(());
     }
     let chosen: Vec<&Subscription> = ticked.iter().map(|&i| active[i]).collect();
+
+    let Some(mode) = ui::choose_reschedule_mode()? else {
+        return Ok(());
+    };
+    if matches!(mode, RescheduleMode::SendNow) {
+        send_now(client, charges, subs, &chosen)?;
+        return show_deliveries(client, addresses);
+    }
 
     let address_ids: Vec<u64> = chosen.iter().filter_map(|s| s.address_id).collect();
     let today = chrono::Local::now().date_naive();
@@ -765,11 +774,132 @@ fn reschedule_deliveries(
         ));
     }
 
-    // Show where everything ships now, so the split can be checked at a glance.
+    show_deliveries(client, addresses)
+}
+
+/// Shows where everything ships now, so the result can be checked at a glance.
+fn show_deliveries(client: &Client, addresses: &[Address]) -> Result<()> {
     let now = client.subscriptions()?;
     ui::info("Deliveries now:");
     for line in deliveries_by_date(&now, addresses) {
         ui::info(&format!("  {line}"));
+    }
+    Ok(())
+}
+
+/// How often, and for how long, a sent charge is followed until it leaves `pending`.
+const POLL_EVERY: Duration = Duration::from_secs(2);
+const POLL_FOR: Duration = Duration::from_secs(30);
+
+/// The queued charges that carry the chosen subscriptions, each once however many
+/// of the subscriptions ride on it, in the order they are first met; and the chosen
+/// subscriptions with no queued charge.
+fn charges_to_send<'a, 'b>(
+    charges: &'a [Charge],
+    chosen: &[&'b Subscription],
+) -> (Vec<&'a Charge>, Vec<&'b Subscription>) {
+    let mut to_send: Vec<&Charge> = Vec::new();
+    let mut without = Vec::new();
+    for sub in chosen {
+        match next_queued(charges, sub.id) {
+            Some(charge) if to_send.iter().any(|c| c.id == charge.id) => {}
+            Some(charge) => to_send.push(charge),
+            None => without.push(*sub),
+        }
+    }
+    (to_send, without)
+}
+
+/// The lines of a charge, named as far as `subs` can: titles of the known
+/// subscriptions, plus a count of the lines it cannot name.
+fn box_contents(charge: &Charge, subs: &[Subscription]) -> String {
+    let (named, unnamed) = siblings(charge, subs, 0);
+    match (named.is_empty(), unnamed) {
+        (_, 0) => named.join(", "),
+        (true, n) => format!("{n} item(s)"),
+        (false, n) => format!("{} plus {n} other item(s)", named.join(", ")),
+    }
+}
+
+/// "Send now": charges the delivery holding each chosen subscription right away.
+/// Recharge acts on the whole charge, so everything in the box ships and is paid for,
+/// which the confirmation says. Each charge is its own call, and is followed until
+/// it succeeds, fails or the wait runs out, because the call itself only starts it.
+fn send_now(
+    client: &Client,
+    charges: &[Charge],
+    subs: &[Subscription],
+    chosen: &[&Subscription],
+) -> Result<()> {
+    let (to_send, without) = charges_to_send(charges, chosen);
+    for sub in &without {
+        ui::info(&format!("{} has no queued delivery to send.", sub.label()));
+    }
+    if to_send.is_empty() {
+        ui::info("Nothing changed.");
+        return Ok(());
+    }
+
+    let mut prompt = String::from("Send now, charged immediately:");
+    for charge in &to_send {
+        let price = match (&charge.total_price, &charge.currency) {
+            (Some(p), Some(c)) => format!("{p} {c}"),
+            (Some(p), None) => p.clone(),
+            _ => "an unknown amount".to_string(),
+        };
+        let when = charge.scheduled_at.as_deref().unwrap_or("—");
+        prompt.push_str(&format!(
+            "\n  Delivery of {when}: {}\n  Charged now: {price}",
+            box_contents(charge, subs)
+        ));
+    }
+    prompt.push_str("\nThe whole box ships, not only the ticked subscriptions.\nGo ahead?");
+    if !ui::confirm_destructive(&prompt)? {
+        ui::info("Nothing changed.");
+        return Ok(());
+    }
+
+    for charge in to_send {
+        let sent = match client.process_charge(charge.id) {
+            Ok(sent) => sent,
+            // A dead session fails every call after it as well.
+            Err(err) if err.downcast_ref::<SessionEnd>().is_some() => return Err(err),
+            Err(err) => {
+                ui::error(&format!("The delivery was not sent: {err:#}"));
+                continue;
+            }
+        };
+        let started = Instant::now();
+        let mut current = sent;
+        let mut lost = None;
+        while current.status.as_deref() == Some("pending") && started.elapsed() < POLL_FOR {
+            std::thread::sleep(POLL_EVERY);
+            match client.charge(charge.id) {
+                Ok(next) => current = next,
+                // A dead session fails every call after it as well.
+                Err(err) if err.downcast_ref::<SessionEnd>().is_some() => return Err(err),
+                Err(err) => {
+                    lost = Some(err);
+                    break;
+                }
+            }
+        }
+        if let Some(err) = lost {
+            // The charge was already sent, so the rest of the deliveries still go out.
+            ui::error(&format!(
+                "Could not check the delivery, it may still be processing: {err:#}"
+            ));
+            continue;
+        }
+        match current.status.as_deref() {
+            Some("success") => ui::info("Sent: the charge went through."),
+            Some("error") => ui::error(&format!(
+                "The charge failed: {}",
+                current.error.as_deref().unwrap_or("no reason given")
+            )),
+            Some("pending") | None => ui::info("Still processing; check again in a moment."),
+            Some(other) => ui::error(&format!("The charge ended as {other}.")),
+        }
     }
     Ok(())
 }
@@ -794,10 +924,10 @@ fn siblings<'a>(charge: &Charge, subs: &'a [Subscription], skipped: u64) -> (Vec
     for item in charge
         .line_items
         .iter()
-        .filter(|li| li.purchase_item_id != Some(skipped))
+        .filter(|li| li.subscription_id() != Some(skipped))
     {
         match item
-            .purchase_item_id
+            .subscription_id()
             .and_then(|id| subs.iter().find(|s| s.id == id))
         {
             Some(sub) => named.push(sub.title()),
@@ -961,6 +1091,34 @@ mod tests {
         assert_eq!(next_queued(&charges, 7).map(|c| c.id), Some(2));
     }
 
+    fn sub_for(id: u64) -> Subscription {
+        sub_at(id, "Box", "2026-11-16", 1)
+    }
+
+    #[test]
+    fn send_now_processes_each_queued_charge_once() {
+        let charges = [
+            charge(1, "queued", "2026-11-16", &[10, 11]),
+            charge(2, "queued", "2026-11-23", &[12]),
+        ];
+        let (a, b, c) = (sub_for(10), sub_for(11), sub_for(12));
+        let (send, without) = charges_to_send(&charges, &[&a, &b, &c]);
+        assert_eq!(send.iter().map(|c| c.id).collect::<Vec<_>>(), [1, 2]);
+        assert!(without.is_empty());
+    }
+
+    #[test]
+    fn send_now_reports_subscriptions_without_a_queued_charge() {
+        let charges = [
+            charge(1, "queued", "2026-11-16", &[10]),
+            charge(2, "success", "2026-11-01", &[11]),
+        ];
+        let (a, b, c) = (sub_for(10), sub_for(11), sub_for(12));
+        let (send, without) = charges_to_send(&charges, &[&a, &b, &c]);
+        assert_eq!(send.iter().map(|c| c.id).collect::<Vec<_>>(), [1]);
+        assert_eq!(without.iter().map(|s| s.id).collect::<Vec<_>>(), [11, 12]);
+    }
+
     #[test]
     fn names_the_siblings_it_knows_and_counts_the_rest() {
         let c = charge(1, "queued", "2026-11-02", &[7, 8]);
@@ -971,6 +1129,24 @@ mod tests {
         .unwrap();
         assert_eq!(siblings(&c, &subs, 7), (vec!["Vanilla"], 0));
         assert_eq!(siblings(&c, &[], 7), (vec![], 1));
+    }
+
+    #[test]
+    fn a_one_time_item_is_not_named_as_a_subscription_sibling() {
+        let mut c = charge(1, "queued", "2026-11-02", &[7, 8]);
+        // A one-time item whose id happens to equal the id of subscription 8.
+        c.line_items.push(
+            serde_json::from_value(serde_json::json!({
+                "purchase_item_id": 8, "purchase_item_type": "onetime"
+            }))
+            .unwrap(),
+        );
+        let subs: Vec<Subscription> = serde_json::from_str(
+            r#"[{"id":8,"status":"active","product_title":"Vanilla",
+                 "order_interval_frequency":4,"order_interval_unit":"weeks"}]"#,
+        )
+        .unwrap();
+        assert_eq!(siblings(&c, &subs, 7), (vec!["Vanilla"], 1));
     }
 
     #[test]

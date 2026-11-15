@@ -157,6 +157,45 @@ impl Client {
         b.read_json::<T>().context("unexpected response body")
     }
 
+    /// A POST whose refusal has to be read: Recharge answers `422` with the reason,
+    /// which [`to_session_end`] would reduce to a status code. Only a `401` ends the
+    /// session; any other refusal becomes "Recharge refused {what}: {reason}" so the
+    /// caller can report it and go on. A failure to reach Recharge still ends the
+    /// session, as everywhere else. Returns the body of a success.
+    fn post_refusable(
+        &self,
+        url: &str,
+        body: Option<serde_json::Value>,
+        what: &str,
+    ) -> Result<String> {
+        let req = self
+            .agent
+            .post(url)
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .header("X-Recharge-Version", API_VERSION)
+            .header("X-Recharge-Access-Token", &self.token)
+            .header("Accept", "application/json");
+        let result = match body {
+            Some(v) => req.send_json(v),
+            None => req.send_empty(),
+        };
+        let mut resp = result.map_err(to_session_end)?;
+        let status = resp.status();
+        let text = resp
+            .body_mut()
+            .read_to_string()
+            .context("unexpected response body")?;
+        if !status.is_success() {
+            if status.as_u16() == 401 {
+                return Err(SessionEnd::Expired.into());
+            }
+            bail!("Recharge refused {what}: {}", explain(&text));
+        }
+        Ok(text)
+    }
+
     /// A cheap request used to prove the session is still good.
     pub fn check_alive(&self) -> Result<()> {
         let _: serde_json::Value = self.get(&format!("{API_BASE}/customers"), &[])?;
@@ -272,30 +311,11 @@ impl Client {
     /// and only a `401` ends the session. Through [`to_session_end`] a `422` would end
     /// it, and the caller could no longer report that one subscription and go on.
     pub fn set_next_charge_date(&self, id: u64, date: &str) -> Result<Subscription> {
-        let mut resp = self
-            .agent
-            .post(&format!(
-                "{API_BASE}/subscriptions/{id}/set_next_charge_date"
-            ))
-            .config()
-            .http_status_as_error(false)
-            .build()
-            .header("X-Recharge-Version", API_VERSION)
-            .header("X-Recharge-Access-Token", &self.token)
-            .header("Accept", "application/json")
-            .send_json(date_body(date))
-            .map_err(to_session_end)?;
-        let status = resp.status();
-        let text = resp
-            .body_mut()
-            .read_to_string()
-            .context("unexpected response body")?;
-        if !status.is_success() {
-            if status.as_u16() == 401 {
-                return Err(SessionEnd::Expired.into());
-            }
-            bail!("Recharge refused the date: {}", explain(&text));
-        }
+        let text = self.post_refusable(
+            &format!("{API_BASE}/subscriptions/{id}/set_next_charge_date"),
+            Some(date_body(date)),
+            "the date",
+        )?;
         let resp: SubscriptionEnvelope =
             serde_json::from_str(&text).context("unexpected response body")?;
         resp.subscription
@@ -323,6 +343,27 @@ impl Client {
             &format!("{API_BASE}/charges/{charge_id}/skip"),
             Some(serde_json::json!({ "purchase_item_ids": [subscription_id] })),
         )?;
+        resp.charge.context("the charge was not returned")
+    }
+
+    /// One charge, fetched to follow it after [`Client::process_charge`].
+    pub fn charge(&self, id: u64) -> Result<Charge> {
+        let resp: ChargeEnvelope = self.get(&format!("{API_BASE}/charges/{id}"), &[])?;
+        resp.charge.context("the charge was not returned")
+    }
+
+    /// "Send now": charges a queued delivery immediately, with every line on it.
+    /// The `200` only means `pending`; the outcome (`success`, or `error` with the
+    /// reason) arrives later, so follow it with [`Client::charge`]. A second call on
+    /// the same charge is a `422 "charge already processed"`.
+    pub fn process_charge(&self, id: u64) -> Result<Charge> {
+        let text = self.post_refusable(
+            &format!("{API_BASE}/charges/{id}/process"),
+            None,
+            "to send the delivery now",
+        )?;
+        let resp: ChargeEnvelope =
+            serde_json::from_str(&text).context("unexpected response body")?;
         resp.charge.context("the charge was not returned")
     }
 
@@ -390,29 +431,11 @@ impl Client {
     /// `commit=true` regenerates the queued charges before answering, which is what
     /// makes a create on an existing delivery date join that delivery.
     pub fn create_subscription(&self, body: &serde_json::Value) -> Result<Subscription> {
-        let resp = self
-            .agent
-            .post(&format!("{API_BASE}/subscriptions?commit=true"))
-            .config()
-            .http_status_as_error(false)
-            .build()
-            .header("X-Recharge-Version", API_VERSION)
-            .header("X-Recharge-Access-Token", &self.token)
-            .header("Accept", "application/json")
-            .send_json(body.clone())
-            .map_err(to_session_end)?;
-        let status = resp.status();
-        let mut resp = resp;
-        let text = resp
-            .body_mut()
-            .read_to_string()
-            .context("unexpected response body")?;
-        if !status.is_success() {
-            if status.as_u16() == 401 {
-                return Err(SessionEnd::Expired.into());
-            }
-            bail!("Recharge refused the subscription: {}", explain(&text));
-        }
+        let text = self.post_refusable(
+            &format!("{API_BASE}/subscriptions?commit=true"),
+            Some(body.clone()),
+            "the subscription",
+        )?;
         let resp: SubscriptionEnvelope =
             serde_json::from_str(&text).context("unexpected response body")?;
         resp.subscription
@@ -466,6 +489,14 @@ mod tests {
                 other => panic!("expected Rejected for {code}, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn a_charge_already_processed_keeps_the_reason() {
+        assert_eq!(
+            explain(r#"{"errors":{"status":"charge already processed"}}"#),
+            "charge already processed"
+        );
     }
 
     #[test]

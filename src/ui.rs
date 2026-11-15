@@ -399,6 +399,27 @@ pub fn choose_reschedule(
         .context("this needs an interactive terminal")
 }
 
+/// What to do with the ticked subscriptions.
+pub enum RescheduleMode {
+    MoveToDate,
+    SendNow,
+}
+
+/// Asks whether to move the ticked subscriptions to a date or to ship them now.
+/// Returns `None` on Back.
+pub fn choose_reschedule_mode() -> Result<Option<RescheduleMode>> {
+    let rows = [
+        "Move to a date…".to_string(),
+        "Send now (ships today, charged immediately)".to_string(),
+        BACK.to_string(),
+    ];
+    Ok(match pick("What to do", &rows, 0)? {
+        0 => Some(RescheduleMode::MoveToDate),
+        1 => Some(RescheduleMode::SendNow),
+        _ => None,
+    })
+}
+
 /// Returns the picked plan, or `None` when the user backs out.
 pub fn choose_plan<'a>(catalogue: &'a Catalogue, sub: &Subscription) -> Result<Option<&'a Plan>> {
     let plans = catalogue.subscription_plans_for(sub.product_id());

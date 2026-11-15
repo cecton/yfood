@@ -25,6 +25,9 @@ storefront API with the resulting one-hour access token.
   choose. A box is the subscriptions at an address that share a date, so moving some
   of them apart from the rest splits it; the confirmation shows what stays behind.
   Reachable from the subscription's menu, or as "Reschedule deliveries…" below the list.
+- "Send now" in the same flow ships the queued delivery today instead of moving it. It
+  charges the whole box immediately, so the confirmation lists what ships together and the
+  price; the tool then follows the payment for up to 30 seconds and reports its outcome.
 - Cancel, or reactivate, a subscription.
 - Open the full Recharge customer portal in your browser for everything else.
 
@@ -90,6 +93,8 @@ add:    GET  api.rechargeapps.com/addresses                       (first use onl
 swap:   PUT  api.rechargeapps.com/subscriptions/<id>?commit=true  {"plan_id":<id>,"external_variant_id":{"ecommerce":"<id>"}}
 move:   POST api.rechargeapps.com/subscriptions/<id>/change_address  {"address_id":<id>}
 reschedule: POST api.rechargeapps.com/subscriptions/<id>/set_next_charge_date  {"date":"YYYY-MM-DD"}
+send now: POST api.rechargeapps.com/charges/<id>/process          (no body)
+        GET  api.rechargeapps.com/charges/<id>                    (every 2 s until it leaves pending)
 ```
 
 The whole plan catalogue is fetched once and kept in memory, so frequency menus
@@ -117,12 +122,12 @@ an active subscription; it is not a filter. `available_country_codes` is not use
 all: the account this was written against receives products listed as `["DE"]`
 only. Titles repeat across kinds and markets, so the menu shows the SKU too.
 
-The create body carries the plan id *and* the plan's interval. Recharge does not
+The create body carries the plan id _and_ the plan's interval. Recharge does not
 validate `plan_id`, and an id it does not recognise is dropped without an error,
 which leaves a subscription with no delivery interval at all; sending the interval
 explicitly means a stale plan id only costs the discount, not the cadence. The
-first delivery defaults to the date of the next queued charge *at the chosen
-address* — a charge ships to a single address — so the new line joins a box that is
+first delivery defaults to the date of the next queued charge _at the chosen
+address_ — a charge ships to a single address — so the new line joins a box that is
 shipping anyway instead of opening a second one on the same day.
 
 Every other request sends `X-Recharge-Version: 2021-11`, which pins the response

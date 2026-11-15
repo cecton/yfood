@@ -156,6 +156,14 @@ pub struct Charge {
     pub address_id: Option<u64>,
     #[serde(default)]
     pub line_items: Vec<LineItem>,
+    /// What the whole box costs, as Recharge writes it ("40.70").
+    #[serde(default)]
+    pub total_price: Option<String>,
+    #[serde(default)]
+    pub currency: Option<String>,
+    /// Why a charge failed, once its status is `error`.
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 impl Charge {
