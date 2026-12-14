@@ -2,8 +2,9 @@ use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 
 use crate::models::{
-    API_VERSION, Address, AddressPage, Charge, ChargeEnvelope, ChargePage, Plan, PlanPage,
-    PortalAccess, Product, ProductSearchPage, Subscription, SubscriptionEnvelope, SubscriptionPage,
+    API_VERSION, Address, AddressPage, Charge, ChargeEnvelope, ChargePage, Onetime,
+    OnetimeEnvelope, OnetimePage, Plan, PlanPage, PortalAccess, Product, ProductSearchPage,
+    Subscription, SubscriptionEnvelope, SubscriptionPage,
 };
 
 pub const API_BASE: &str = "https://api.rechargeapps.com";
@@ -27,6 +28,17 @@ fn address_body(address_id: u64) -> serde_json::Value {
 /// The reschedule call's body: the date, as `YYYY-MM-DD`.
 fn date_body(date: &str) -> serde_json::Value {
     serde_json::json!({ "date": date })
+}
+
+fn quantity_body(quantity: u32) -> serde_json::Value {
+    serde_json::json!({ "quantity": quantity })
+}
+
+/// A one-time item's date. The field is not the `date` of [`Client::set_next_charge_date`]:
+/// `PUT /onetimes/<id>` answers `200` and changes nothing for `{"date": …}`, so a wrong
+/// name is a silent no-op rather than an error.
+fn onetime_date_body(date: &str) -> serde_json::Value {
+    serde_json::json!({ "next_charge_scheduled_at": date })
 }
 
 /// The swap call's body. No `quantity`: leaving it out keeps the current one. The plan
@@ -93,6 +105,13 @@ fn to_session_end(e: ureq::Error) -> anyhow::Error {
     } else {
         SessionEnd::Rejected(e.to_string()).into()
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Write {
+    Post,
+    Put,
+    Delete,
 }
 
 pub struct Client {
@@ -168,18 +187,56 @@ impl Client {
         body: Option<serde_json::Value>,
         what: &str,
     ) -> Result<String> {
-        let req = self
-            .agent
-            .post(url)
-            .config()
-            .http_status_as_error(false)
-            .build()
-            .header("X-Recharge-Version", API_VERSION)
-            .header("X-Recharge-Access-Token", &self.token)
-            .header("Accept", "application/json");
-        let result = match body {
-            Some(v) => req.send_json(v),
-            None => req.send_empty(),
+        self.write_refusable(Write::Post, url, body, what)
+    }
+
+    fn put_refusable(
+        &self,
+        url: &str,
+        body: Option<serde_json::Value>,
+        what: &str,
+    ) -> Result<String> {
+        self.write_refusable(Write::Put, url, body, what)
+    }
+
+    fn write_refusable(
+        &self,
+        method: Write,
+        url: &str,
+        body: Option<serde_json::Value>,
+        what: &str,
+    ) -> Result<String> {
+        // `DELETE` takes no body and ureq types its builder differently, so the two
+        // shapes cannot share one value; both read a refusal the same way.
+        let result = match method {
+            Write::Delete => self
+                .agent
+                .delete(url)
+                .config()
+                .http_status_as_error(false)
+                .build()
+                .header("X-Recharge-Version", API_VERSION)
+                .header("X-Recharge-Access-Token", &self.token)
+                .header("Accept", "application/json")
+                .call(),
+            Write::Post | Write::Put => {
+                let builder = if method == Write::Put {
+                    self.agent.put(url)
+                } else {
+                    self.agent.post(url)
+                };
+                let req = builder
+                    .config()
+                    .http_status_as_error(false)
+                    .build()
+                    .header("X-Recharge-Version", API_VERSION)
+                    .header("X-Recharge-Access-Token", &self.token)
+                    .header("Accept", "application/json");
+                match body {
+                    Some(v) => req.send_json(v),
+                    None => req.send_empty(),
+                }
+            }
         };
         let mut resp = result.map_err(to_session_end)?;
         let status = resp.status();
@@ -241,6 +298,70 @@ impl Client {
             &[("include", "address")],
             |p: SubscriptionPage| (p.subscriptions, p.next_cursor),
         )
+    }
+
+    /// The one-time items queued on the account. Each belongs to an address and a date,
+    /// not to a subscription.
+    pub fn onetimes(&self) -> Result<Vec<Onetime>> {
+        self.paginate(&format!("{API_BASE}/onetimes"), &[], |p: OnetimePage| {
+            (p.onetimes, p.next_cursor)
+        })
+    }
+
+    /// Adds a product to a delivery as a one-time item.
+    ///
+    /// `next_charge_scheduled_at` decides the delivery; `commit=true` rebuilds the
+    /// queued charges, so a date with a charge already queued joins that box, and an
+    /// empty one gets a delivery of its own. A body without `address_id` answers
+    /// `404 "Not Found"` rather than a validation error, and one without a date is
+    /// refused, so both are always sent.
+    pub fn create_onetime(&self, body: &serde_json::Value) -> Result<Onetime> {
+        let text = self.post_refusable(
+            &format!("{API_BASE}/onetimes"),
+            Some(body.clone()),
+            "the one-time item",
+        )?;
+        let resp: OnetimeEnvelope =
+            serde_json::from_str(&text).context("unexpected response body")?;
+        resp.onetime.context("the one-time item was not returned")
+    }
+
+    /// Moves a one-time item to another date. `commit=true` rebuilds the queued charges
+    /// around it, or the item stays on the charge it was written to.
+    pub fn set_onetime_date(&self, id: u64, date: &str) -> Result<Onetime> {
+        let text = self.put_refusable(
+            &format!("{API_BASE}/onetimes/{id}?commit=true"),
+            Some(onetime_date_body(date)),
+            "the date",
+        )?;
+        let resp: OnetimeEnvelope =
+            serde_json::from_str(&text).context("unexpected response body")?;
+        resp.onetime.context("the one-time item was not returned")
+    }
+
+    /// Changes how many of a one-time item ship. Same call as
+    /// [`Client::set_onetime_date`], which is why both send `commit=true`.
+    pub fn set_onetime_quantity(&self, id: u64, quantity: u32) -> Result<Onetime> {
+        let text = self.put_refusable(
+            &format!("{API_BASE}/onetimes/{id}?commit=true"),
+            Some(quantity_body(quantity)),
+            "the quantity",
+        )?;
+        let resp: OnetimeEnvelope =
+            serde_json::from_str(&text).context("unexpected response body")?;
+        resp.onetime.context("the one-time item was not returned")
+    }
+
+    /// Removes a one-time item. `DELETE` answers `204` with no body, and `commit=true`
+    /// is what takes it off the queued charge.
+    pub fn delete_onetime(&self, id: u64) -> Result<()> {
+        self.write_refusable(
+            Write::Delete,
+            &format!("{API_BASE}/onetimes/{id}?commit=true"),
+            None,
+            "the removal",
+        )?;
+        Ok(())
     }
 
     /// The full plan catalogue, including the `onetime` plans the catalogue keeps
@@ -464,6 +585,26 @@ mod tests {
             date_body("2026-11-09"),
             serde_json::json!({ "date": "2026-11-09" })
         );
+    }
+
+    #[test]
+    fn a_onetime_date_uses_the_full_field_name() {
+        // `PUT /onetimes/<id>` answers 200 and changes nothing to `{"date": …}`, which
+        // is what `set_next_charge_date` takes. A wrong name is a silent no-op, so the
+        // field it does accept is pinned here rather than discovered in the UI.
+        assert_eq!(
+            onetime_date_body("2026-12-27"),
+            serde_json::json!({ "next_charge_scheduled_at": "2026-12-27" })
+        );
+        assert!(
+            onetime_date_body("2026-12-27").get("date").is_none(),
+            "the reschedule field is silently ignored by this endpoint"
+        );
+    }
+
+    #[test]
+    fn a_onetime_quantity_is_a_plain_number() {
+        assert_eq!(quantity_body(3), serde_json::json!({ "quantity": 3 }));
     }
 
     #[test]

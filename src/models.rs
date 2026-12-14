@@ -105,6 +105,12 @@ impl Plan {
         self.kind == "subscription"
     }
 
+    /// The plan a one-time item of this product names. It carries no interval, and may
+    /// carry a discount, which naming it is what applies.
+    pub fn is_onetime(&self) -> bool {
+        self.kind == "onetime"
+    }
+
     pub fn product_id(&self) -> Option<&str> {
         self.external_product_id.as_ref().and_then(ExternalId::id)
     }
@@ -183,6 +189,10 @@ pub struct LineItem {
     pub purchase_item_id: Option<u64>,
     #[serde(default)]
     pub purchase_item_type: Option<String>,
+    /// Present on every line of a charge, subscription or not: the only way to name a
+    /// line the subscription list cannot.
+    #[serde(default)]
+    pub title: Option<String>,
 }
 
 impl LineItem {
@@ -193,6 +203,61 @@ impl LineItem {
             .then_some(self.purchase_item_id)
             .flatten()
     }
+}
+
+/// A one-time item: a product charged once, on one delivery.
+///
+/// Recharge scopes it to an `address_id` and a `next_charge_scheduled_at`, not to a
+/// subscription — there is no subscription id in the record, and
+/// `/subscriptions/<id>/onetimes` is a `404`. The charge queued for that date at that
+/// address is what it rides on, and creating one on an empty date opens a delivery of
+/// its own.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Onetime {
+    pub id: u64,
+    #[serde(default)]
+    pub address_id: Option<u64>,
+    #[serde(default)]
+    pub product_title: Option<String>,
+    #[serde(default)]
+    pub variant_title: Option<String>,
+    #[serde(default)]
+    pub sku: Option<String>,
+    #[serde(default)]
+    pub quantity: u32,
+    /// The full price of one unit, with no subscription discount.
+    #[serde(default)]
+    pub price: Option<String>,
+    #[serde(default)]
+    pub presentment_currency: Option<String>,
+    #[serde(default)]
+    pub next_charge_scheduled_at: Option<String>,
+    #[serde(default)]
+    pub is_cancelled: bool,
+    #[serde(default)]
+    pub external_product_id: Option<ExternalId>,
+    #[serde(default)]
+    pub external_variant_id: Option<ExternalId>,
+}
+
+impl Onetime {
+    pub fn title(&self) -> &str {
+        self.product_title.as_deref().unwrap_or("(untitled)")
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OnetimePage {
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub onetimes: Vec<Onetime>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OnetimeEnvelope {
+    #[serde(default)]
+    pub onetime: Option<Onetime>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -362,6 +427,13 @@ impl Prices {
             .and_then(|p| p.discounted_price.as_deref())
     }
 
+    /// The full price of one unit, before the subscription discount: what a one-time
+    /// item is charged. 79 of this store's 510 variants differ — `20.35` subscribed,
+    /// `23.94` one time — so the two must not be shown interchangeably.
+    pub fn full(&self) -> Option<&str> {
+        self.own_currency().and_then(|p| p.unit_price.as_deref())
+    }
+
     pub fn currency(&self) -> Option<&str> {
         self.own_currency()
             .map(|p| p.currency.as_str())
@@ -383,6 +455,10 @@ pub struct PresentmentPrice {
     pub default_currency: bool,
     #[serde(default)]
     pub discounted_price: Option<String>,
+    /// The undiscounted price of one unit. Present on every entry of this store's
+    /// `/product_search`, but defaulted so an older payload still reads.
+    #[serde(default)]
+    pub unit_price: Option<String>,
 }
 
 /// `/product_search` paginates with `page` and a `has_more` flag, not with a cursor.
@@ -486,5 +562,66 @@ mod product_tests {
 
         let bare: Address = serde_json::from_value(serde_json::json!({"id": 7})).unwrap();
         assert_eq!(bare.label(), "address 7");
+    }
+}
+
+#[cfg(test)]
+mod onetime_tests {
+    use super::*;
+
+    /// Trimmed from a live `/onetimes` answer.
+    const FIXTURE: &str = r#"{
+        "next_cursor": null,
+        "onetimes": [
+            {
+                "id": 928853540,
+                "address_id": 174179223,
+                "customer_id": 159737565,
+                "external_product_id": { "ecommerce": "9047081058616" },
+                "external_variant_id": { "ecommerce": "47997689168184" },
+                "is_cancelled": false,
+                "next_charge_scheduled_at": "2026-12-20",
+                "presentment_currency": "EUR",
+                "price": "31.99",
+                "product_title": "Fruity Raspberry",
+                "quantity": 1,
+                "sku": "30025",
+                "variant_title": null
+            }
+        ]
+    }"#;
+
+    #[test]
+    fn reads_the_onetimes_payload() {
+        let page: OnetimePage = serde_json::from_str(FIXTURE).unwrap();
+        let item = &page.onetimes[0];
+        assert_eq!(item.id, 928853540);
+        assert_eq!(item.address_id, Some(174179223));
+        assert_eq!(item.title(), "Fruity Raspberry");
+        assert_eq!(item.sku.as_deref(), Some("30025"));
+        assert_eq!(item.quantity, 1);
+        assert_eq!(item.price.as_deref(), Some("31.99"));
+        assert_eq!(item.next_charge_scheduled_at.as_deref(), Some("2026-12-20"));
+        assert!(!item.is_cancelled);
+    }
+
+    #[test]
+    fn a_minimal_onetime_still_reads() {
+        let item: Onetime = serde_json::from_str(r#"{"id": 7}"#).unwrap();
+        assert_eq!(item.title(), "(untitled)");
+        assert_eq!(item.sku, None);
+        assert_eq!(item.quantity, 0);
+        assert_eq!(item.address_id, None);
+    }
+
+    #[test]
+    fn a_charge_line_carries_the_title_of_a_one_time_item() {
+        let line: LineItem = serde_json::from_str(
+            r#"{"purchase_item_id": 928853540, "purchase_item_type": "onetime",
+                "title": "Fruity Raspberry"}"#,
+        )
+        .unwrap();
+        assert_eq!(line.subscription_id(), None, "an id of another kind");
+        assert_eq!(line.title.as_deref(), Some("Fruity Raspberry"));
     }
 }

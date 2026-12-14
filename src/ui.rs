@@ -6,7 +6,7 @@ use console::Term;
 use dialoguer::{Confirm, Input, MultiSelect, Select, theme::ColorfulTheme};
 
 use crate::catalogue::{Catalogue, Target};
-use crate::models::{Address, Plan, Subscription};
+use crate::models::{Address, Onetime, Plan, Subscription};
 
 /// The label on a row whose variant the store reports as not in stock.
 const OUT_OF_STOCK: &str = "out of stock";
@@ -96,6 +96,7 @@ pub enum Action {
     Frequency,
     Quantity,
     Address,
+    Onetime,
     Skip,
     Reschedule,
     Swap,
@@ -106,7 +107,10 @@ pub enum Action {
 }
 
 /// The rows of the action menu, each with the action it runs. Rescheduling, swapping
-/// and cancelling only make sense on an active subscription.
+/// and cancelling only make sense on an active subscription; a one-time item can be
+/// added whether or not the subscription is active, since it belongs to the address and
+/// the date rather than to the subscription — but a cancelled one has no next delivery
+/// to point at, so the row does not name one.
 pub fn action_menu(sub: &Subscription) -> Vec<(String, Action)> {
     let mut rows = vec![
         (
@@ -118,12 +122,20 @@ pub fn action_menu(sub: &Subscription) -> Vec<(String, Action)> {
             Action::Quantity,
         ),
         ("Change the delivery address".to_string(), Action::Address),
+        (
+            if sub.is_active() {
+                "Add a one-time product to this delivery".to_string()
+            } else {
+                "Add a one-time product".to_string()
+            },
+            Action::Onetime,
+        ),
         ("Skip the next delivery".to_string(), Action::Skip),
     ];
     if sub.is_active() {
         let now = sub.next_charge_scheduled_at.as_deref().unwrap_or("—");
         rows.insert(
-            4,
+            5,
             (
                 format!("Reschedule the next delivery (now {now})"),
                 Action::Reschedule,
@@ -171,55 +183,59 @@ fn sort_for_menu(subs: &mut [Subscription]) {
 }
 
 /// What the top-level menu resolves to. The list of subscriptions is no longer the
-/// only way out of the program, so the caller has to be told which of the four.
+/// only way out of the program, so the caller has to be told which of the five.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Choice {
     /// An index into the slice `choose_subscription` sorted.
     Subscription(usize),
     NewSubscription,
+    Onetime,
     Reschedule,
     Quit,
 }
 
-/// The rows of the subscription menu and the index of the "New subscription" entry,
-/// which is the list length. "Reschedule deliveries…" follows it when there is an
-/// active subscription to move. Split out from [`choose_subscription`] so the shape can
-/// be tested without a terminal.
+/// The rows of the subscription menu, each with what picking it means.
+///
+/// The choices travel with the rows. Recovering them from the row count is arithmetic
+/// that the next entry added silently breaks — "Reschedule deliveries…" is only there
+/// when an active subscription is, so the count does not identify a row on its own.
+/// Split out from [`choose_subscription`] so the shape can be tested without a terminal.
 pub fn subscription_menu(
     subs: &mut [Subscription],
     stock: &HashMap<String, bool>,
-) -> (Vec<String>, usize) {
+) -> Vec<(String, Choice)> {
     sort_for_menu(subs);
-    let count = subs.len();
-    let mut rows: Vec<String> = subs.iter().map(|s| subscription_line(s, stock)).collect();
-    rows.push("New subscription…".to_string());
+    let mut rows: Vec<(String, Choice)> = subs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (subscription_line(s, stock), Choice::Subscription(i)))
+        .collect();
+    rows.push(("New subscription…".to_string(), Choice::NewSubscription));
+    rows.push(("One-time products…".to_string(), Choice::Onetime));
     if subs.iter().any(Subscription::is_active) {
-        rows.push("Reschedule deliveries…".to_string());
+        rows.push(("Reschedule deliveries…".to_string(), Choice::Reschedule));
     }
-    rows.push("Quit".to_string());
-    (rows, count)
+    rows.push(("Quit".to_string(), Choice::Quit));
+    rows
 }
 
-/// The menu shows the list in [`sort_for_menu`] order and returns an index into
+/// The menu shows the list in [`sort_for_menu`] order and resolves to an index into
 /// that same (now sorted) slice, so the caller can index it directly. "New
-/// subscription", "Reschedule deliveries" and "Quit" are appended after the list, so
-/// an account with no subscriptions still has something to pick.
+/// subscription", "One-time products", "Reschedule deliveries" and "Quit" are appended
+/// after the list, so an account with no subscriptions still has something to pick.
 pub fn choose_subscription(
     subs: &mut [Subscription],
     stock: &HashMap<String, bool>,
 ) -> Result<Choice> {
-    let (rows, count) = subscription_menu(subs, stock);
-    let prompt = if count == 0 {
+    let menu = subscription_menu(subs, stock);
+    let prompt = if subs.is_empty() {
         "No subscriptions yet"
     } else {
         "Subscriptions"
     };
-    let reschedulable = rows.len() == count + 3;
-    Ok(match pick(prompt, &rows, 0)? {
-        i if i == count => Choice::NewSubscription,
-        i if i == count + 1 && reschedulable => Choice::Reschedule,
-        i if i > count => Choice::Quit,
-        i => Choice::Subscription(i),
-    })
+    let labels: Vec<String> = menu.iter().map(|(label, _)| label.clone()).collect();
+    let index = pick(prompt, &labels, 0)?;
+    Ok(menu.get(index).map_or(Choice::Quit, |(_, choice)| *choice))
 }
 
 /// What a step of the new-subscription screen resolves to: a pick, or Back to the step
@@ -258,17 +274,27 @@ fn address_row(address: &Address, current: Option<u64>) -> String {
     }
 }
 
-/// `"Fruity Strawberry    Drink   60002_DE   20.35 EUR"` — the title alone is not
-/// enough: 90 products share 30 titles, and the same drink is sold per market.
-pub fn target_line(target: &Target) -> String {
-    let price = match (
-        target.variant.prices.discounted(),
-        target.variant.prices.currency(),
-    ) {
+/// The price a row shows. A one-time item is charged the full price, not the 15 %
+/// cheaper one a subscription pays: 79 of this store's 510 variants differ, so
+/// quoting the subscription price in the one-time menu would underquote them all.
+pub fn price_label(target: &Target, one_time: bool) -> String {
+    let price = if one_time {
+        target.variant.prices.full()
+    } else {
+        target.variant.prices.discounted()
+    };
+    match (price, target.variant.prices.currency()) {
         (Some(price), Some(currency)) => format!("{price} {currency}"),
         (Some(price), None) => price.to_string(),
         _ => "-".to_string(),
-    };
+    }
+}
+
+/// `"Fruity Strawberry    Drink   60002_DE   20.35 EUR"` — the title alone is not
+/// enough: 90 products share 30 titles, and the same drink is sold per market. With
+/// `one_time` the row is priced at what a one-time item is charged.
+fn target_line(target: &Target, one_time: bool) -> String {
+    let price = price_label(target, one_time);
     let line = format!(
         "{:<24} {:<7} {:<12} {:>10}",
         truncate(&target.product.title, 24),
@@ -285,16 +311,16 @@ pub fn target_line(target: &Target) -> String {
 
 /// The product menu: one row per title and kind, so a drink sold in several markets
 /// is one row. A title sold in a single market shows its SKU and price, since there
-/// is no market step to show them later.
-pub fn choose_group(groups: &[&[Target]]) -> Result<Nav<usize>> {
-    let mut rows: Vec<String> = groups.iter().map(|g| group_line(g)).collect();
+/// is no market step to show them later. `one_time` prices the rows as one-time items.
+pub fn choose_group(groups: &[&[Target]], one_time: bool) -> Result<Nav<usize>> {
+    let mut rows: Vec<String> = groups.iter().map(|g| group_line(g, one_time)).collect();
     rows.push(BACK.to_string());
     Ok(nav(pick("Which product?", &rows, 0)?, groups.len()))
 }
 
-fn group_line(group: &[Target]) -> String {
+fn group_line(group: &[Target], one_time: bool) -> String {
     match group {
-        [only] => target_line(only),
+        [only] => target_line(only, one_time),
         [first, ..] => format!(
             "{:<24} {:<7} {} markets",
             truncate(&first.product.title, 24),
@@ -306,10 +332,10 @@ fn group_line(group: &[Target]) -> String {
 }
 
 /// The market of a title, with its SKU and price. Only asked when the title is sold in
-/// more than one.
-pub fn choose_market(group: &[Target]) -> Result<Nav<usize>> {
+/// more than one. `one_time` prices the rows as one-time items.
+pub fn choose_market(group: &[Target], one_time: bool) -> Result<Nav<usize>> {
     let title = group.first().map_or("", |t| t.product.title.as_str());
-    let mut rows: Vec<String> = group.iter().map(target_line).collect();
+    let mut rows: Vec<String> = group.iter().map(|t| target_line(t, one_time)).collect();
     rows.push(BACK.to_string());
     Ok(nav(
         pick(&format!("Which market for {title}?"), &rows, 0)?,
@@ -462,6 +488,101 @@ pub fn ask_quantity(current: u32) -> Result<Option<u32>> {
     Ok(if qty == current { None } else { Some(qty) })
 }
 
+/// A one-time item on the list: what it is, how many, the delivery it rides on and what
+/// it costs. `address` is the shipping address, passed only when the account has several
+/// — `manage_onetimes` decides that, the same way `deliveries_by_date` labels a delivery
+/// by address only when there is more than one to tell apart.
+pub fn onetime_line(item: &Onetime, address: Option<&Address>) -> String {
+    let price = match (item.price.as_deref(), item.presentment_currency.as_deref()) {
+        (Some(p), Some(c)) => format!("{p} {c}"),
+        (Some(p), None) => p.to_string(),
+        _ => "—".to_string(),
+    };
+    let mut line = format!(
+        "{:<5} {:<24} {:>2}×  {:<10}  next {:<10} {:>10}",
+        item.id,
+        truncate(item.title(), 24),
+        item.quantity,
+        truncate(item.sku.as_deref().unwrap_or("-"), 10),
+        item.next_charge_scheduled_at.as_deref().unwrap_or("—"),
+        price
+    );
+    if let Some(address) = address {
+        line.push_str(&format!("  · {}", address.label()));
+    }
+    line
+}
+
+/// What the one-time screen resolves to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OnetimeChoice {
+    /// The item at this index of the list shown.
+    Edit(usize),
+    Add,
+    Back,
+}
+
+/// The one-time items already queued, one row each, then "Add…" and "Back". An empty
+/// list is allowed: an account with no one-time item still has to reach Add.
+pub fn choose_onetime(rows: &[String]) -> Result<OnetimeChoice> {
+    let mut items = rows.to_vec();
+    items.push("Add a one-time product…".to_string());
+    items.push(BACK.to_string());
+    Ok(match pick("One-time products", &items, 0)? {
+        i if i < rows.len() => OnetimeChoice::Edit(i),
+        i if i == rows.len() => OnetimeChoice::Add,
+        _ => OnetimeChoice::Back,
+    })
+}
+
+/// What to do with a one-time item that is already on a delivery.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OnetimeEdit {
+    Quantity,
+    Move,
+    Remove,
+}
+
+pub fn choose_onetime_edit(item: &Onetime) -> Result<Option<OnetimeEdit>> {
+    let rows = [
+        format!("Change quantity (now {})", item.quantity),
+        "Move to another delivery".to_string(),
+        "Remove it from the delivery".to_string(),
+        BACK.to_string(),
+    ];
+    Ok(
+        match pick(&format!("What about {}?", item.title()), &rows, 0)? {
+            0 => Some(OnetimeEdit::Quantity),
+            1 => Some(OnetimeEdit::Move),
+            2 => Some(OnetimeEdit::Remove),
+            _ => None,
+        },
+    )
+}
+
+/// Zero is refused rather than sent: Recharge's answer to a zero-quantity item is
+/// untested, and Remove is the way to take one off.
+fn check_onetime_quantity(quantity: &u32) -> Result<(), &'static str> {
+    if *quantity == 0 {
+        Err("0 is not a quantity — use Remove")
+    } else {
+        Ok(())
+    }
+}
+
+/// A quantity for a one-time item, its current value as the default so Enter means
+/// "leave it". Returns `None` when unchanged.
+pub fn ask_onetime_quantity(current: u32) -> Result<Option<u32>> {
+    let theme = theme();
+    let qty: u32 = Input::<u32>::with_theme(&theme)
+        .with_prompt(format!("How many (now {current})"))
+        .default(current)
+        .validate_with(check_onetime_quantity)
+        .interact_text_on(&term())
+        .context("this needs an interactive terminal")?;
+    Ok((qty != current).then_some(qty))
+}
+
 /// Returns `None` when the user leaves it blank, meaning "do not cancel".
 ///
 /// The usual reason is prefilled as initial text rather than as a dialoguer
@@ -508,6 +629,12 @@ pub fn error(msg: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_zero_one_time_quantity_is_refused() {
+        assert!(super::check_onetime_quantity(&0).is_err());
+        assert!(super::check_onetime_quantity(&1).is_ok());
+    }
+
     use super::*;
 
     #[test]
@@ -526,6 +653,29 @@ mod tests {
         for bad in ["", "tomorrow", "09-11-2026", "2026-13-01", "2026-02-30"] {
             assert!(parse_date(bad, today).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_cancelled_subscription_is_not_told_it_has_this_delivery() {
+        // A cancelled subscription has no next delivery, so the one-time row must not
+        // claim one; it still has to be reachable, since the item belongs to the
+        // address rather than to the subscription.
+        let sub = |status: &str| -> Subscription {
+            serde_json::from_value(serde_json::json!({
+                "id": 1, "status": status, "order_interval_frequency": 2,
+                "order_interval_unit": "weeks", "next_charge_scheduled_at": "2026-11-02"
+            }))
+            .unwrap()
+        };
+        let row = |status| -> String {
+            action_menu(&sub(status))
+                .into_iter()
+                .find(|(_, a)| *a == Action::Onetime)
+                .map(|(label, _)| label)
+                .unwrap()
+        };
+        assert_eq!(row("active"), "Add a one-time product to this delivery");
+        assert_eq!(row("cancelled"), "Add a one-time product");
     }
 
     #[test]
@@ -633,7 +783,7 @@ mod tests {
             product: &product,
             variant: product.variant().unwrap(),
         };
-        let rendered = target_line(&line);
+        let rendered = target_line(&line, false);
         assert!(rendered.contains("Classic Choco"), "{rendered}");
         assert!(rendered.contains("Drink"), "{rendered}");
         assert!(rendered.contains("002_NL"), "the SKU is the disambiguator");
@@ -658,7 +808,7 @@ mod tests {
             product: &product,
             variant: product.variant().unwrap(),
         };
-        let rendered = target_line(&line);
+        let rendered = target_line(&line, false);
         assert!(rendered.contains("Bottle deposit"), "{rendered}");
         assert!(rendered.contains("Deposit"), "{rendered}");
         assert!(
@@ -685,10 +835,13 @@ mod tests {
             serde_json::json!({"id": 4, "sku": "60002_AT"}),
         );
         let line = |p: &crate::models::Product| {
-            target_line(&Target {
-                product: p,
-                variant: p.variant().unwrap(),
-            })
+            target_line(
+                &Target {
+                    product: p,
+                    variant: p.variant().unwrap(),
+                },
+                false,
+            )
         };
         assert!(
             line(&sold_out).ends_with(OUT_OF_STOCK),

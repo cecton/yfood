@@ -59,6 +59,15 @@ impl Catalogue {
             .filter(|p| p.is_subscription())
             .collect()
     }
+
+    /// The single `onetime` plan a product is sold as, if any.
+    ///
+    /// A product has at most one, and it carries no interval. It can carry a discount
+    /// (the Batman bars are 10 % off), which naming it on a one-time item is what
+    /// applies, so the create call sends its id when it exists.
+    pub fn onetime_plan_for(&self, product_id: Option<&str>) -> Option<&Plan> {
+        self.plans_for(product_id).find(|p| p.is_onetime())
+    }
 }
 
 /// A product a new subscription can be created for, with the variant id the create
@@ -116,6 +125,40 @@ pub fn stock_by_variant(products: &[Product]) -> HashMap<String, bool> {
         .flat_map(|p| p.variants.iter())
         .filter_map(|v| v.available.map(|available| (v.id.to_string(), available)))
         .collect()
+}
+
+/// The products that can be added to a delivery as a one-time item.
+///
+/// Almost the rule of [`targets`], with the one difference that matters: a subscription
+/// plan is not required, because a one-time item needs none. Twenty-five products —
+/// every bar, the shaker, the bottle deposit, several drinks — are sold one-time only
+/// and have no subscription plan at all, so [`targets`] drops them; they are exactly
+/// what people add to a delivery. The `onetime` plan is required, and every offered
+/// product on this store has one.
+pub fn onetime_targets<'a>(products: &'a [Product], catalogue: &'a Catalogue) -> Vec<Target<'a>> {
+    let mut targets: Vec<Target> = Vec::new();
+    for product in products.iter().filter(|p| p.is_offered()) {
+        let Some(variant) = product.variant() else {
+            continue;
+        };
+        if catalogue
+            .onetime_plan_for(Some(&product.product_id()))
+            .is_none()
+        {
+            continue;
+        }
+        targets.push(Target { product, variant });
+    }
+    // The same order the subscription menu uses, for the same reason: a title repeats
+    // across kinds and markets, and the SKU tells them apart.
+    targets.sort_by_key(|t| {
+        (
+            t.product.kind.clone(),
+            t.product.title.to_lowercase(),
+            t.variant.sku().unwrap_or_default().to_lowercase(),
+        )
+    });
+    targets
 }
 
 /// Splits sorted targets into one group per title and kind: the markets a drink is
@@ -335,5 +378,110 @@ mod target_tests {
             [vec!["002_DE", "002_NL"], vec!["sku-444"], vec!["sku-333"]],
             "the drink's two markets share a row; the powder with the same title does not"
         );
+    }
+}
+
+#[cfg(test)]
+mod onetime_tests {
+    use super::*;
+
+    fn plan(id: u64, kind: &str, product: &str, freq: Option<i64>) -> Plan {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "type": kind,
+            "title": if kind == "onetime" { "One-time".to_string() } else { format!("plan {id}") },
+            "external_product_id": { "ecommerce": product },
+            "subscription_preferences": {
+                "order_interval_frequency": freq,
+                "interval_unit": if freq.is_some() { Some("week") } else { None },
+            }
+        }))
+        .unwrap()
+    }
+
+    fn product_with(id: u64, title: &str, kind: &str) -> Product {
+        serde_json::from_value(serde_json::json!({
+            "external_product_id": id,
+            "title": title,
+            "type": kind,
+            "is_published": true,
+            "is_deleted": false,
+            "in_recharge": true,
+            "tags": ["show-in-collection"],
+            "variants": [{ "id": id * 10, "sku": format!("sku-{id}"), "is_deleted": false }],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_product_sold_only_one_time_is_a_one_time_target() {
+        // Every bar, the shaker and the bottle deposit are sold one-time only: no
+        // subscription plan, so `targets` drops them and the one-time menu must not.
+        let catalogue = Catalogue::new(vec![
+            plan(1, "onetime", "111", None),
+            plan(2, "subscription", "222", Some(4)),
+            plan(3, "onetime", "222", None),
+        ]);
+        let products = vec![
+            product_with(111, "Fruity Raspberry", "Bar"),
+            product_with(222, "Classic Choco", "Drink"),
+            product_with(333, "Ghost", "Drink"),
+        ];
+        let one_time: Vec<&str> = onetime_targets(&products, &catalogue)
+            .iter()
+            .map(|t| t.product.title.as_str())
+            .collect();
+        assert_eq!(one_time, ["Fruity Raspberry", "Classic Choco"]);
+        let subscribed: Vec<&str> = targets(&products, &catalogue)
+            .iter()
+            .map(|t| t.product.title.as_str())
+            .collect();
+        assert_eq!(
+            subscribed,
+            ["Classic Choco"],
+            "the bar has no subscription plan, so it stays out of that menu"
+        );
+    }
+
+    #[test]
+    fn a_onetime_target_still_needs_an_offered_product_and_a_variant() {
+        let catalogue = Catalogue::new(vec![
+            plan(1, "onetime", "111", None),
+            plan(2, "onetime", "222", None),
+            plan(3, "onetime", "333", None),
+            plan(4, "onetime", "444", None),
+        ]);
+        let mut hidden = product_with(111, "Shaker", "Shaker");
+        hidden.tags = vec!["hide-in-recharge".into()];
+        let mut no_variant = product_with(222, "Ghost", "Bar");
+        no_variant.variants.clear();
+        let mut unpublished = product_with(333, "Staged", "Bar");
+        unpublished.is_published = false;
+        let products = [
+            hidden,
+            no_variant,
+            unpublished,
+            product_with(444, "Bar", "Bar"),
+        ];
+        let targets: Vec<&str> = onetime_targets(&products, &catalogue)
+            .iter()
+            .map(|t| t.product.title.as_str())
+            .collect();
+        assert_eq!(targets, ["Bar"]);
+    }
+
+    #[test]
+    fn a_onetime_plan_is_found_per_product() {
+        let catalogue = Catalogue::new(vec![
+            plan(1, "subscription", "111", Some(4)),
+            plan(2, "onetime", "111", None),
+            plan(3, "subscription", "222", Some(6)),
+        ]);
+        assert_eq!(
+            catalogue.onetime_plan_for(Some("111")).map(|p| p.id),
+            Some(2)
+        );
+        assert!(catalogue.onetime_plan_for(Some("222")).is_none());
+        assert!(catalogue.onetime_plan_for(None).is_none());
     }
 }
